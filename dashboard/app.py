@@ -89,17 +89,21 @@ def _provision_local_uf2(ssid: str, password: str, broker_ipv4: str) -> tuple[bo
     ninja = Path.home() / ".pico-sdk" / "ninja" / "v1.13.2" / "ninja.exe"
     if not build_dir.is_dir() or not ninja.is_file():
         return False, "BUILD_FAILED"
-    cfg = (
-        "#pragma once\n\n"
-        f'#define PEGATRON_WIFI_SSID "{_c_escape(ssid)}"\n'
-        f'#define PEGATRON_WIFI_PASSWORD "{_c_escape(password)}"\n'
-        f'#define PEGATRON_BROKER_IPV4 "{_c_escape(broker_ipv4)}"\n'
-        '#define PEGATRON_MQTT_PASSWORD ""\n'
-        "#define PEGATRON_REFERENCE_1_MM 82\n"
-        "#define PEGATRON_REFERENCE_2_MM 82\n"
-    )
-    (build_dir / "pegatron_local_config.h").write_text(cfg, encoding="utf-8")
+    config_path = build_dir / "pegatron_local_config.h"
     try:
+        references = "\n".join(
+            line for line in config_path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("#define PEGATRON_REFERENCE_")
+        )
+        cfg = (
+            "#pragma once\n\n"
+            f'#define PEGATRON_WIFI_SSID "{_c_escape(ssid)}"\n'
+            f'#define PEGATRON_WIFI_PASSWORD "{_c_escape(password)}"\n'
+            f'#define PEGATRON_BROKER_IPV4 "{_c_escape(broker_ipv4)}"\n'
+            '#define PEGATRON_MQTT_PASSWORD ""\n'
+            f"{references}\n"
+        )
+        config_path.write_text(cfg, encoding="utf-8")
         proc = subprocess.run(
             [str(ninja), "-C", str(build_dir)],
             capture_output=True,

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import Dashboard, app
+from app import Dashboard, app, _provision_local_uf2
 from protocol import Ack, Availability, Telemetry
 from serial_bridge import SerialState
 
@@ -67,6 +67,23 @@ class SerialBridgeTests(unittest.TestCase):
         self.assertEqual(ack.result, "executed")
         self.assertTrue(st.parse_line("[TRAM2] TEST: servo day (2500 us)"))
         self.assertEqual(st.stations[2]["push_count"], 1)
+
+    def test_wifi_provision_preserves_calibrated_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ninja = root / ".pico-sdk" / "ninja" / "v1.13.2" / "ninja.exe"
+            ninja.parent.mkdir(parents=True)
+            ninja.touch()
+            config = root / "build" / "pegatron_local_config.h"
+            config.parent.mkdir()
+            references = "#define PEGATRON_REFERENCE_1_MM 107\n#define PEGATRON_REFERENCE_2_MM 106\n"
+            config.write_text(references, encoding="utf-8")
+
+            with patch("app.__file__", str(root / "dashboard" / "app.py")), \
+                    patch.object(Path, "home", return_value=root), \
+                    patch("app.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+                self.assertTrue(_provision_local_uf2("Test Wi-Fi", "test-password", "127.0.0.1")[0])
+            self.assertIn(references, config.read_text(encoding="utf-8"))
 
     def test_offline_pico_wifi_scan_and_provision_uf2(self):
         with tempfile.TemporaryDirectory() as tmp:

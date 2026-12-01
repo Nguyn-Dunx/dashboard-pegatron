@@ -134,17 +134,19 @@ static_assert(SERVO2_PUSH_US >= SERVO_MIN_US && SERVO2_PUSH_US <= SERVO_MAX_US, 
 #error "Tram 1 dung SG90 + LM393, can USE_SORTER_ENGINE=1 (tranh 2 co che cung dieu khien GP10)"
 #endif
 #if USE_SORTER_ENGINE
-#define DEFAULT_H0_MM       89.0   // Mat bang tai thuc te ~88-92mm (dung neu luc boot bi vat che ToF)
-#define DETECT_DELTA_MM     8.0    // Nguong phat hien vat thap hon mat bang (mm), cao hon nhieu bang trong
+#define DEFAULT_H0_MM       105.0   // Moc du phong khi chua co H0 rieng cho tung tram
+#define DETECT_DELTA_MM     10.0    // Nguong phat hien vat thap hon mat bang (mm), cao hon nhieu bang trong
+#define DETECT_DELTA_TRAM2_MM 5.5   // H0=106 mm: nhan S den d=100 mm, nha khi d>=101 mm
 #define CLEAR_DELTA_MM      5.0    // Tre hysteresis mo khoa WaitClear (mm)
 #define THRESHOLD_SM_MM     7.0    // Nguong T_SM (<=7mm: S, >7mm: M)
 #define THRESHOLD_ML_MM     20.0   // Nguong T_ML (>20mm: L)
-#define L_HEIGHT_MIN_MM     28.0   // L that 40mm, ToF do ~33 (thap ~7mm). h>=28 la L (Tram 1)
-#define L_HEIGHT_MAX_MM     100.0  // Chieu cao toi da size L (Tram 1)
-#define M_HEIGHT_MIN_MM     18.0   // M that 30mm, ToF do ~22. 18<=h<28 la M di thang; S do ~13-17 (Tram 2 day S)
-#define M_HEIGHT_MAX_MM     28.0   // L duoc xet truoc nen h>=28 la L
+#define L_HEIGHT_MIN_MM     25.0   // Tram 1: H0=107 mm, ToF do L o 72-81 mm -> h=26-35 mm
+#define L_HEIGHT_MAX_MM     90.0  // Chieu cao toi da size L (Tram 1)
+#define M_HEIGHT_MIN_MM     18.0   // M that 30mm, ToF do ~22 mm; M di thang
+#define M_HEIGHT_MAX_MM     L_HEIGHT_MIN_MM // L duoc xet truoc tai bien chung
 #define MIN_VALID_SAMPLES   5      // Toi thieu 5 mau hop le (~75ms @ 68Hz, dung yeu cau config_valid)
-#define S_HEIGHT_MIN_MM     5.0    // S: [5, M_HEIGHT_MIN_MM), can hieu chuan tren may
+#define S_HEIGHT_MIN_MM     10.0   // Can duoi size S o tram 1
+#define S_HEIGHT_MIN_TRAM2_MM 6.0  // Tram 2: ToF do S o 92-100 mm -> h=6-14 mm
 #define SOLENOID_MAX_ON_MS  600    // Chan tren thoi gian hut solenoid (ms)
 #define SOLENOID_MIN_OFF_MS 120    // Thoi gian hoi toi thieu giua hai nhip gat (ms)
 #define SOLENOID_RATED_DUTY 0.25   // Gioi han nhiet trong cua so 60s
@@ -1394,7 +1396,7 @@ int main() {
         sorter_core::StationConfig cfg{};
         cfg.station = static_cast<unsigned>(i + 1);
         cfg.h0_mm = ref_mm;
-        cfg.detect_delta_mm = DETECT_DELTA_MM;
+        cfg.detect_delta_mm = (i == 0) ? DETECT_DELTA_MM : DETECT_DELTA_TRAM2_MM;
         cfg.clear_delta_mm = CLEAR_DELTA_MM;
         cfg.threshold_sm_mm = THRESHOLD_SM_MM;
         cfg.threshold_ml_mm = THRESHOLD_ML_MM;
@@ -1403,7 +1405,7 @@ int main() {
         cfg.l_max_mm = L_HEIGHT_MAX_MM;
         cfg.m_min_mm = M_HEIGHT_MIN_MM;
         cfg.m_max_mm = M_HEIGHT_MAX_MM;
-        cfg.s_min_mm = S_HEIGHT_MIN_MM;
+        cfg.s_min_mm = (i == 0) ? S_HEIGHT_MIN_MM : S_HEIGHT_MIN_TRAM2_MM;
         cfg.min_valid_samples = MIN_VALID_SAMPLES;
         cfg.clear_samples = 2;
         cfg.max_valid_distance_mm = static_cast<double>(MAX_VALID_RANGE_MM);

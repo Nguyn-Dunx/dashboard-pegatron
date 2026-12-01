@@ -1,5 +1,17 @@
 # Lỗi và khác biệt cấu hình đã xác nhận
 
+## HW-06 — Ngưỡng trạm 2 bỏ sót vật S (2026-12-01)
+
+- Base SHA `f070e36`. Với H0 trạm 2 là 106 mm, log vật S có d=92–100 mm (h=6–14 mm). Ngưỡng phát hiện 10 mm chỉ bắt đầu đo khi d<96 mm. Giá trị h<10 mm cũng nằm dưới cận S cũ.
+- Hiệu chỉnh riêng trạm 2. Phát hiện với delta 5,5 mm, cận S là 6 mm. Giữ delta nhả 5 mm, tương ứng d≥101 mm trong hai mẫu hợp lệ liên tiếp. Log băng trống trước đó có d=102–108 mm.
+- Gate 0 dùng ngưỡng firmware kiểm tra vật S ở d=100 mm, nhả `WAIT_CLR` ở d=101 mm, băng trống không kích và mẫu M đi thẳng. Bộ kiểm tra C++ và build Pico 2 W đạt. Cần xác nhận ToF và LM393 khi chạy băng thực tế.
+
+## HW-05 — Hiệu chuẩn biên L/M và giữ H0 khi cấu hình Wi-Fi (2026-12-01)
+
+- Base SHA `f070e36`. Dùng H0 trạm 1 là 107 mm từ log băng trống. Mẫu L có d=72–81 mm, tương ứng h=26–35 mm. Ngưỡng 28 mm xếp h=26 mm vào M. Bước tạo UF2 từ dashboard đặt lại cả hai H0 về 82 mm.
+- Ảnh hưởng đến phân loại hai trạm vì dùng chung ngưỡng L/M. Cận L mới là 25 mm. Bản build tại máy dùng H0 là 107/106 mm. Dashboard giữ các mốc H0 đã cấu hình trong bản build.
+- Gate 0 dùng kiểm tra C++ với d=81 mm cho L và h=22 mm cho M, cùng `test_wifi_provision_preserves_calibrated_references`. Cần chạy vật M và L trên băng để xác nhận biên thực tế.
+
 ## ALG-01 — Tuyến trạm 2 và kết quả ngoài khoảng (2026-11-27)
 
 - Base SHA: `020163d`; bản sửa chưa commit, thay thế tuyến trong HW-03/D-13.

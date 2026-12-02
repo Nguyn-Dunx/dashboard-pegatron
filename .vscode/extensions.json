@@ -1,13 +1,13 @@
 {
     "recommendations": [
-        "marus25.cortex-debug",
-        "ms-vscode.cpptools",
         "ms-vscode.cpptools-extension-pack",
         "ms-vscode.vscode-serial-monitor",
+        "paulober.pico-w-go",
+        "ms-vscode.cpptools",
         "raspberry-pi.raspberry-pi-pico",
-        "ms-python.python",
-        "visualstudioexptteam.vscodeintellicode",
         "ms-python.vscode-pylance",
-        "paulober.pico-w-go"
+        "marus25.cortex-debug",
+        "visualstudioexptteam.vscodeintellicode",
+        "ms-python.python"
     ]
 }

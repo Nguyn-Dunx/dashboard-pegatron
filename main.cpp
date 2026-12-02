@@ -61,7 +61,7 @@
 static_assert(RELAY_ACTIVE_LEVEL >= -1 && RELAY_ACTIVE_LEVEL <= 1, "RELAY_ACTIVE_LEVEL phai la -1, 0 hoac 1");
 
 #ifndef ENABLE_WIFI
-#define ENABLE_WIFI 0 // 0: tam bo Wi-Fi/MQTT, chay doc lap
+#define ENABLE_WIFI 1 // 0: tam bo Wi-Fi/MQTT, chay doc lap
 #endif
 
 #define I2C_BAUDRATE (50 * 1000) // 50 kHz: chong nhieu EMI dong co bang tai tot hon 100 kHz
@@ -383,8 +383,9 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
     if (raw != s.position_last_raw)
     {
         s.position_last_raw = raw;
-        printf("[%s LM393] DO=%u -> %s (t=%lu ms)\n", s.name, (unsigned)raw,
-               active ? "CO VAT" : "KHONG VAT", (unsigned long)now);
+        printf("[%s LM393] DO=%u -> %s (t=%lu ms, Q=%u, RL26=%u)\n", s.name, (unsigned)raw,
+               active ? "CO VAT" : "KHONG VAT", (unsigned long)now,
+               (unsigned)s.servo_gate.q_count, (unsigned)gpio_get_out_level(RELAY_PIN));
     }
 
     auto &g = s.servo_gate;
@@ -500,9 +501,10 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
                     g.stage = TrialStage::Extended;
                     g.stage_since = now;
                     ++s.push_count;
-                    printf(">>> [%s] LM393 THAY VAT -> KICH SERVO GP%u DAY RA: PWM=%u us trong %lu ms (lan #%lu)\n",
+                    printf(">>> [%s] LM393 THAY VAT -> KICH SERVO GP%u DAY RA: PWM=%u us trong %lu ms (lan #%lu, RL26=%u)\n",
                            s.name, (unsigned)s.sol_pin, (unsigned)s.servo_push_us,
-                           (unsigned long)g.push_ms, (unsigned long)s.push_count);
+                           (unsigned long)g.push_ms, (unsigned long)s.push_count,
+                           (unsigned)gpio_get_out_level(RELAY_PIN));
                 }
             }
         }
@@ -560,7 +562,9 @@ static void stationManualTest(Station &s, uint32_t now)
         s.manual_test_active = true;
         ++s.push_count;
         servoWrite(s, s.servo_push_us);
-        printf("[%s] TEST: servo day (%u us)\n", s.name, (unsigned)s.servo_push_us);
+        printf("[%s] TEST: servo GP%u day (%u us) | RL26=%u\n",
+               s.name, (unsigned)s.sol_pin, (unsigned)s.servo_push_us,
+               (unsigned)gpio_get_out_level(RELAY_PIN));
     }
     else if (s.actuator.trigger_manual(now, s.on_time_ms))
     {
@@ -619,7 +623,8 @@ static void i2cBusInit(Station &s)
 
 static bool tofInit(Station &s)
 {
-    s.last_retry_ms = millis();
+    const uint32_t t_enter = millis();
+    s.last_retry_ms = t_enter;
     // Reset cung: keo LPN/XSHUT xuong 0V roi nha (input + pull-up, an toan ca khi module tu keo len VIN).
     const uint xshut = (s.i2c == i2c0) ? TOF1_XSHUT_PIN : TOF2_XSHUT_PIN;
     gpio_init(xshut);
@@ -636,8 +641,8 @@ static bool tofInit(Station &s)
     s.sensor_initialized = s.tof->init(true);
     if (!s.sensor_initialized)
     {
-        printf("[%s] LOI: Khong khoi tao duoc VL53L1X tren %s (SDA=GP%u, SCL=GP%u)\n",
-               s.name, s.i2c == i2c0 ? "I2C0" : "I2C1", s.sda_pin, s.scl_pin);
+        printf("[%s] LOI: Khong khoi tao duoc VL53L1X tren %s (mat %lu ms)\n",
+               s.name, s.i2c == i2c0 ? "I2C0" : "I2C1", (unsigned long)(millis() - t_enter));
         const auto &diag = s.tof->initDiagnostic();
         printf("[%s] TOF_DIAG stage=%s model=0x%04X boot=0x%02X SDA_IDLE=%u SCL_IDLE=%u",
                s.name, diag.stage, (unsigned)diag.model_id, (unsigned)diag.boot_status, sda_idle, scl_idle);
@@ -1506,17 +1511,22 @@ static void handleSerialCommands()
             printf("[CLI] TEST TU CHOI: %s\n", reason);
             return;
         }
-        if (system_fsm.state() != sorter_core::SystemState::Idle)
+        if (system_fsm.state() != sorter_core::SystemState::Idle &&
+            system_fsm.state() != sorter_core::SystemState::Running)
         {
-            printf("[CLI] Dang %s - nhan 'p' de tam dung truoc khi test Solenoid.\n",
+            printf("[CLI] Dang %s - khong the test Servo.\n",
                    fsmStateName(system_fsm.state()));
             return;
         }
         Station &s = stations[(ch == '1') ? 0 : 1];
         if (!s.sensor_ok)
         {
-            printf("[%s] Bo qua test: TOF_UNAVAILABLE\n", s.name);
-            return;
+            printf("[%s] CANH BAO: ToF chua san sang nhung van cho phep test Servo...\n", s.name);
+        }
+        if (gpio_get_out_level(RELAY_PIN) == 0)
+        {
+            printf("[%s] LUU Y: RL26=0 (MY4 dang ngat). Neu servo khong chay, hay bam START (RL26=1) roi bam lai phim %c!\n",
+                   s.name, ch);
         }
         stationManualTest(s, now);
     }
@@ -1668,8 +1678,22 @@ int main()
         pollControls();
         handleSerialCommands();
 #endif
+        const uint32_t t0 = millis();
         stationUpdate(stations[0]);
+        const uint32_t t1 = millis();
         stationUpdate(stations[1]);
+        const uint32_t t2 = millis();
+
+        if (t1 - t0 >= 25)
+        {
+            printf("[LOG-LAG] TRAM1 chiem CPU %lu ms (sensor_ok=%d) -> Gay tre nut bam!\n",
+                   (unsigned long)(t1 - t0), stations[0].sensor_ok ? 1 : 0);
+        }
+        if (t2 - t1 >= 25)
+        {
+            printf("[LOG-LAG] TRAM2 chiem CPU %lu ms (sensor_ok=%d) -> Gay tre nut bam!\n",
+                   (unsigned long)(t2 - t1), stations[1].sensor_ok ? 1 : 0);
+        }
 
         uint32_t now = millis();
         if (now - last_print >= PRINT_PERIOD_MS)

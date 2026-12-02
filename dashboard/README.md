@@ -1,8 +1,10 @@
 # Dashboard IoT PEGATRON
 
+Xem [hướng dẫn sử dụng dashboard](../docs/huong-dan-dashboard.md) để chạy trên Windows, theo dõi buổi phân loại, xem log USB và build UF2.
+
 ## Console USB và điều khiển máy thật
 
-Chạy `run-dashboard.bat` để mở dashboard máy thật, broker và chương trình thu log USB (mặc định COM6; sửa cổng trong file nếu khác). Console web hiển thị 200 dòng gần nhất; các dòng nhận khi dashboard và broker đang kết nối được lưu trong `dashboard/data/pico-01.sqlite3`. Không lưu được những dòng phát ra khi USB, broker hoặc dashboard ngắt kết nối. Đóng cửa sổ USB Console trước khi dùng Serial Monitor hoặc nạp firmware. Điều khiển web dùng Wi-Fi/MQTT của Pico, không dùng đường USB log; cấu hình Wi-Fi và broker theo `docs/dashboard.md`. Máy thật cần firmware mới và cấu hình `RELAY_ACTIVE_LEVEL` theo kiểm tra thực tế. Nút E-STOP vật lý vẫn phải cắt nguồn động lực độc lập.
+Chạy `run-dashboard.bat --pico --com COM6` để mở dashboard máy thật, broker và chương trình thu log USB. Thay COM6 nếu Pico dùng cổng khác. **Log & Build → Console Pico** hiển thị 200 dòng USB gần nhất từ `dashboard/data/pico-01.sqlite3`. Dừng launcher trước khi dùng Serial Monitor nếu cổng USB đang bận. Điều khiển web dùng Wi-Fi/MQTT của Pico. Cấu hình Wi-Fi và broker xem trong `docs/dashboard.md`.
 
 Dashboard tiếng Việt chạy trên laptop. Dùng MQTT để nhận dữ liệu hai trạm, FastAPI để phục vụ giao diện và SQLite để lưu lịch sử. Mặc định kết nối thiết bị giả lập. Mỗi ID thiết bị có một tệp dữ liệu riêng.
 
@@ -16,7 +18,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
 ```
 
-Sau đó, nhấp đúp `run-dashboard.bat` ở thư mục gốc để mở dashboard máy thật trong trình duyệt tại [dashboard localhost](http://127.0.0.1:8000). Giữ các cửa sổ broker, dashboard và USB Console mở trong lúc sử dụng; nhấn Ctrl+C trong từng cửa sổ để dừng. Chạy `run-dashboard.bat --sim` từ terminal để dùng simulator. Nếu dashboard đã chạy, nhấp đúp sẽ mở lại phiên hiện tại, kể cả khi phiên đó là giả lập.
+Sau đó, nhấp đúp `run-dashboard.bat` ở thư mục gốc và chọn chế độ để mở [dashboard localhost](http://127.0.0.1:8000). Launcher có thể cài phụ thuộc tự động trong lần chạy đầu. Giữ cửa sổ launcher mở và nhấn Ctrl+C để dừng. Chạy `run-dashboard.bat --sim` để chọn giả lập trực tiếp.
 
 Hoặc mở ba cửa sổ PowerShell trong thư mục `dashboard` và chạy mỗi lệnh ở một cửa sổ:
 
@@ -69,5 +71,5 @@ Nếu chạy giả lập qua Mosquitto, dùng ID `sorter-sim` cho backend, đặ
 
 ## Tích hợp firmware
 
-Xem [hướng dẫn firmware và hợp đồng MQTT](firmware/README.md). Bản vá dành cho firmware C++/Pico SDK của repo BangTaiPhanLoai. Máy thật hiện chỉ giám sát. Các thao tác trên dashboard hoạt động trong giả lập và quyền phát lệnh tới Pico thật được khóa ở cả backend lẫn ACL mặc định.
+Xem [hướng dẫn firmware và hợp đồng MQTT](firmware/README.md) và [cách kết nối Pico thật](../docs/huong-dan-dashboard.md#3-kết-nối-máy-thật). Khi chạy backend thủ công, `PEGATRON_HARDWARE_CONTROL=1` cho phép gửi lệnh tới Pico nếu trạng thái thiết bị đáp ứng điều kiện. Firmware kiểm tra lại lệnh trước khi thực hiện.
 

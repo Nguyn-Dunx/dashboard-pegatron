@@ -1,4 +1,5 @@
 build
+/build-dashboard/
 !.vscode/*
 .omc/
 __pycache__/

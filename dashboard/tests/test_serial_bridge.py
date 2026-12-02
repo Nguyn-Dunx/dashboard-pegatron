@@ -69,21 +69,35 @@ class SerialBridgeTests(unittest.TestCase):
         self.assertEqual(st.stations[2]["push_count"], 1)
 
     def test_wifi_provision_preserves_calibrated_references(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ninja = root / ".pico-sdk" / "ninja" / "v1.13.2" / "ninja.exe"
-            ninja.parent.mkdir(parents=True)
-            ninja.touch()
-            config = root / "build" / "pegatron_local_config.h"
-            config.parent.mkdir()
-            references = "#define PEGATRON_REFERENCE_1_MM 107\n#define PEGATRON_REFERENCE_2_MM 106\n"
-            config.write_text(references, encoding="utf-8")
+        for existing_build in (False, True):
+            with self.subTest(existing_build=existing_build), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = root / "build" / "pegatron_local_config.h"
+                references = "#define PEGATRON_REFERENCE_1_MM 107\n#define PEGATRON_REFERENCE_2_MM 106\n"
+                if existing_build:
+                    config.parent.mkdir()
+                    config.write_text(references, encoding="utf-8")
 
-            with patch("app.__file__", str(root / "dashboard" / "app.py")), \
-                    patch.object(Path, "home", return_value=root), \
-                    patch("app.subprocess.run", return_value=SimpleNamespace(returncode=0)):
-                self.assertTrue(_provision_local_uf2("Test Wi-Fi", "test-password", "127.0.0.1")[0])
-            self.assertIn(references, config.read_text(encoding="utf-8"))
+                def fake_commands(source, directory, env):
+                    return [["cmake"], ["ninja", str(directory)]]
+
+                def build_step(builder, job, command, env, deadline):
+                    self.assertIn("-DENABLE_WIFI=1", env["CXXFLAGS"])
+                    self.assertEqual(env["PEGATRON_BROKER_IPV4"], "192.168.1.55")
+                    if command[0] == "cmake":
+                        expected = ["-DPEGATRON_REFERENCE_1_MM=107", "-DPEGATRON_REFERENCE_2_MM=106"]
+                        self.assertEqual(command[1:], expected if existing_build else [])
+                    else:
+                        (Path(command[1]) / "BangTaiPhanLoai.uf2").write_bytes(b"test UF2")
+
+                with patch("app.__file__", str(root / "dashboard" / "app.py")), \
+                        patch("firmware_build.build_commands", side_effect=fake_commands), \
+                        patch("firmware_build.FirmwareBuilder._run", autospec=True, side_effect=build_step):
+                    self.assertEqual(_provision_local_uf2("Test Wi-Fi", "test-password", "192.168.1.55"),
+                                     (True, "PROVISIONED_UF2:192.168.1.55"))
+                self.assertTrue((root / "build-dashboard" / "BangTaiPhanLoai.uf2").is_file())
+                if existing_build:
+                    self.assertEqual(config.read_text(encoding="utf-8"), references)
 
     def test_offline_pico_wifi_scan_and_provision_uf2(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,7 +133,8 @@ class SerialBridgeTests(unittest.TestCase):
                         if st["connect"] and st["connect"]["request_id"] == req_conn:
                             break
                         time.sleep(0.05)
-                    prov.assert_called_once_with("Pegatron-2.4G", "secret-pass", "192.168.1.55")
+                    prov.assert_called_once()
+                    self.assertEqual(prov.call_args.args[:3], ("Pegatron-2.4G", "secret-pass", "192.168.1.55"))
                     self.assertTrue(st["connect"]["ok"])
                     self.assertEqual(st["connect"]["reason"], "PROVISIONED_UF2:192.168.1.55")
                     self.assertNotIn("secret-pass", json.dumps(st))
@@ -148,7 +163,8 @@ class SerialBridgeTests(unittest.TestCase):
                         if st["connect"] and st["connect"]["request_id"] == req_id:
                             break
                         time.sleep(0.05)
-                    prov.assert_called_once_with("BM KTMT", "host-secret-pw", "192.168.1.55")
+                    prov.assert_called_once()
+                    self.assertEqual(prov.call_args.args[:3], ("BM KTMT", "host-secret-pw", "192.168.1.55"))
                     self.assertTrue(st["connect"]["ok"])
                     self.assertEqual(st["connect"]["reason"], "PROVISIONED_UF2:192.168.1.55")
                     self.assertNotIn("host-secret-pw", json.dumps(st))

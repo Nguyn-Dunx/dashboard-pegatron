@@ -125,6 +125,8 @@ class SimulatedSorter:
         if self.operation:
             return "COMMAND_PENDING"
         if action == "ENABLE_SORTING":
+            if self.mode == "sorting":
+                return "ALREADY_SORTING"
             return "OK" if self.mode == "idle" and all(self.home) else "IDLE_AND_HOME_REQUIRED"
         if self.mode != "maintenance":
             return "MAINTENANCE_REQUIRED"
@@ -151,6 +153,7 @@ class SimulatedSorter:
                 "CALIBRATE_TOF": {f"station_{i}": permission("CALIBRATE_TOF", i) for i in (1, 2)},
             },
             **{f"station_{i + 1}": {"height_mm": self.heights[i], "sample_valid": True,
+                                  "distance_mm": self.references[i] - self.heights[i],
                                   "home": self.home[i], "push_count": self.pushes[i],
                                   "reference_mm": self.references[i]} for i in (0, 1)},
         }
@@ -215,11 +218,12 @@ class SimulatedSorter:
         if self.mode == "sorting" and now >= self.next_product:
             self.next_product = now + 0.2
             tray = next(self.sequence)
-            self.heights = [dict(S=30, M=50, L=70)[tray], dict(S=0, M=50, L=70)[tray]]
+            height = {"S": 20, "M": 30, "L": 40}[tray]
+            self.heights = [height, 0 if tray == "L" else height]
             if self.counts[tray] is not None:
                 self.counts[tray] += 1
-            if tray in ("S", "M"):
-                self.pushes[int(tray == "M")] += 1
+            if tray != "M":
+                self.pushes[int(tray == "S")] += 1
 
         if self.operation and now >= self.operation[1]:
             command, _ = self.operation

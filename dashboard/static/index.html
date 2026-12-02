@@ -3,125 +3,190 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>PEGATRON · Bàn điều khiển phân loại</title>
-  <link rel="stylesheet" href="/static/style.css?v=7">
-  <script defer src="/static/dashboard.js?v=7"></script>
-  <script defer src="/static/wifi.js"></script>
+  <title>PEGATRON · Băng tải phân loại</title>
+  <link rel="stylesheet" href="/static/style.css?v=8">
+  <script defer src="/static/dashboard.js?v=8"></script>
+  <script defer src="/static/firmware.js"></script>
+  <script defer src="/static/wifi.js?v=2"></script>
 </head>
 <body>
 <a class="skip" href="#main">Đến nội dung chính</a>
 <header class="mast">
   <div class="mast-inner">
-    <a class="brand" href="/" aria-label="PEGATRON, trang tổng quan">
-      <svg width="29" height="29" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="7" stroke="currentColor" stroke-width="1.5"/><path d="M7 10h14M7 14h14m-14 4h8m3-2 3 2-3 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <a class="brand" href="#tong-quan" aria-label="PEGATRON, tổng quan">
+      <svg width="32" height="32" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="7" stroke="currentColor" stroke-width="1.5"/><path d="M7 10h14M7 14h14m-14 4h8m3-2 3 2-3 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>PEGATRON <small>IoT</small></span>
     </a>
     <nav aria-label="Điều hướng chính">
-      <a href="#tong-quan">Tổng quan</a><a href="#cau-hinh">Cấu hình</a><a href="#dieu-khien">Điều khiển</a><a href="#lich-su">Lịch sử</a>
+      <a href="#tong-quan" data-view aria-current="page">Tổng quan</a>
+      <a href="#lich-su" data-view>Lịch sử</a>
+      <a href="#cau-hinh" data-view>Cấu hình</a>
+      <a href="#log-build" data-view>Log &amp; Build</a>
     </nav>
-    <span class="network-label">Mạng nội bộ</span>
-    <button id="wifi-open" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="Wi‑Fi của thiết bị" title="Wi‑Fi của thiết bị">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 8.8a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16.2a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
-    </button>
+    <div class="mast-tools">
+      <span id="source" class="badge neutral" hidden></span>
+      <button id="wifi-open" class="icon-btn" type="button" aria-haspopup="dialog" aria-label="Wi-Fi" title="Wi-Fi">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 8.8a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16.2a5 5 0 0 1 6 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+      </button>
+    </div>
   </div>
 </header>
-<main id="main">
-  <section id="tong-quan" aria-labelledby="overview-title">
+<main id="main" tabindex="-1">
+  <section id="tong-quan" class="view" aria-labelledby="overview-title">
     <div class="page-heading">
-      <div><h1 id="overview-title">Bàn điều khiển phân loại</h1><p>Giám sát chiều cao, cơ cấu gạt và số sản phẩm vào khay.</p></div>
-      <div class="connection">
-        <div class="tags"><span id="connection" class="badge neutral" role="status">Đang kết nối</span><span id="source" class="badge neutral" hidden></span></div>
-        <span id="updated">Đang chờ dữ liệu thiết bị</span>
+      <div><h1 id="overview-title" tabindex="-1">Băng tải phân loại</h1><p id="updated">Đang chờ dữ liệu thiết bị</p></div>
+      <div class="connection" aria-label="Kết nối">
+        <span id="connection" class="badge neutral" role="status">Đang kết nối thiết bị</span>
+        <span id="broker-state" class="badge neutral">Broker MQTT</span>
       </div>
     </div>
-
-    <div class="status-strip" aria-label="Trạng thái hệ thống">
-      <div><span>Chế độ phân loại</span><strong id="mode">—</strong></div>
-      <div><span>Dừng khẩn tại máy</span><strong id="estop">—</strong></div>
-      <div><span>Sản lượng xác nhận · 10 giây</span><strong id="rate">—</strong></div>
-      <div><span>Lỗi đang hoạt động</span><strong id="faults">—</strong></div>
-    </div>
-    <p id="stale-warning" class="notice" hidden>Đang hiển thị dữ liệu cuối. Điều khiển từ dashboard đã khóa.</p>
-
-    <section class="panel flow" aria-labelledby="flow-title">
-      <div class="panel-heading"><div><h2 id="flow-title">Hai trạm phân loại</h2><p>L được gạt tại Trạm 1, S được gạt tại Trạm 2. M đi thẳng tới cuối băng (không đẩy).</p></div></div>
-      <div class="belt" aria-label="Thứ tự trên băng tải">
-        <span class="belt-node">Đầu vào</span>
-        <span class="belt-node" id="belt-node-1">Trạm 1 · <b class="l">Gạt L</b></span>
-        <span class="belt-node" id="belt-node-2">Trạm 2 · <b class="s">Gạt S</b></span>
-        <span class="belt-node">Khay <b class="m">M</b> (cuối băng)</span>
+    <section class="panel operations" aria-labelledby="control-title">
+      <div class="mode-block">
+        <h2 id="control-title">Trạng thái vận hành</h2>
+        <strong id="mode" class="mode">Đang chờ dữ liệu</strong>
       </div>
-      <div class="stations" id="stations"></div>
+      <div id="sorting-controls" class="sorting-controls"></div>
+      <p class="command-feedback" id="command-feedback" role="status">Kết quả lệnh sẽ hiện ở đây.</p>
+      <p id="stale-warning" class="notice" hidden>Đang hiển thị số liệu cuối. Các lệnh trên web đang khóa.</p>
     </section>
-
-    <section id="cau-hinh" class="panel" aria-labelledby="config-title">
-      <div class="panel-heading"><div><h2 id="config-title">Cấu hình hai trạm (nhập tay)</h2><p>Nhập khoảng chiều cao vật độc lập cho từng trạm — không phụ thuộc mốc H0 và cho phép để khe đệm chống sai số ToF.</p></div></div>
-      <form id="config-form">
-        <div class="config-stations">
-          <div class="config-box">
-            <h3>Trạm 1 · <span class="l">Gạt L</span></h3>
-            <div class="config-grid">
-              <div><label for="cfg-l-min">Chiều cao L từ (mm)</label><input id="cfg-l-min" type="number" step="0.5" min="0" max="299" required></div>
-              <div><label for="cfg-l-max">Chiều cao L đến (mm)</label><input id="cfg-l-max" type="number" step="0.5" min="1" max="300" required></div>
-              <div><label for="cfg-s1-on">Thời gian đẩy (ms)</label><input id="cfg-s1-on" type="number" step="10" min="50" max="600" required></div>
-            </div>
-          </div>
-          <div class="config-box">
-            <h3>Trạm 2 · <span class="s">Gạt S</span></h3>
-            <p>Giới hạn dưới của M cũng là ranh giới trên của S.</p>
-            <div class="config-grid">
-              <div><label for="cfg-m-min">Chiều cao M từ (mm)</label><input id="cfg-m-min" type="number" step="0.5" min="0" max="299" required></div>
-              <div><label for="cfg-m-max">Chiều cao M đến (mm)</label><input id="cfg-m-max" type="number" step="0.5" min="1" max="300" required></div>
-              <div><label for="cfg-s2-on">Thời gian đẩy (ms)</label><input id="cfg-s2-on" type="number" step="10" min="50" max="600" required></div>
-            </div>
-          </div>
+    <div class="overview-grid">
+      <section class="panel count-panel" aria-labelledby="counts-title">
+        <div class="panel-heading counts-heading">
+          <div><h2 id="counts-title">Số sản phẩm phân loại</h2><p id="count-scope">Số đếm từ thiết bị</p></div>
+          <div class="rate"><span id="rate">—</span><small>Sản lượng · 10 giây</small></div>
         </div>
-        <p id="cfg-preview" class="helper"></p>
-        <div class="config-actions"><button id="cfg-save" type="submit">Lưu &amp; áp dụng xuống mạch</button><span id="cfg-feedback" class="helper" role="status"></span></div>
-      </form>
+        <dl class="counts" id="counts"></dl>
+      </section>
+      <section class="timing-panel" aria-labelledby="timing-title">
+        <h2 id="timing-title">Thời gian phân loại</h2>
+        <strong class="timer" id="sorting-time">—</strong>
+        <p id="timing-basis">Chưa mở buổi chạy</p>
+        <div class="timing-footer"><span>Thời lượng buổi chạy</span><strong id="run-time">—</strong></div>
+      </section>
+      <section class="panel flow" aria-labelledby="flow-title">
+        <div class="panel-heading"><h2 id="flow-title">Dây chuyền</h2></div>
+        <ol class="belt" aria-label="Tuyến phân loại trên băng tải">
+          <li class="belt-node belt-end"><span>Đầu vào</span></li>
+          <li class="belt-node station-l" id="belt-node-1"><span>Trạm 1</span><strong>Gạt L</strong></li>
+          <li class="belt-node station-s" id="belt-node-2"><span>Trạm 2</span><strong>Gạt S</strong></li>
+          <li class="belt-node belt-end"><span>Cuối băng</span><strong>M đi thẳng</strong></li>
+        </ol>
+        <div class="stations" id="stations"></div>
+      </section>
+      <div class="overview-aside">
+        <section class="panel" aria-labelledby="run-title">
+          <div class="panel-heading"><h2 id="run-title">Buổi chạy</h2><span class="badge neutral" id="run-status">Chưa mở</span></div>
+          <p class="run-name-display" id="current-run-name" hidden></p>
+          <form id="run-form">
+            <div id="run-name-field"><label for="run-name">Tên buổi</label><input id="run-name" maxlength="80" placeholder="Ví dụ: Lượt thử 01"></div>
+            <button id="start-run" type="submit" class="secondary" disabled>Bắt đầu buổi chạy</button>
+            <button id="end-run" type="button" class="secondary" hidden>Kết thúc buổi chạy</button>
+          </form>
+          <p id="run-feedback" role="status" class="helper">Tạo buổi để ghi số đếm và thời gian.</p>
+        </section>
+        <section class="panel" aria-labelledby="health-title">
+          <div class="panel-heading"><h2 id="health-title">Tình trạng thiết bị</h2></div>
+          <dl class="health-list">
+            <div><dt>Tín hiệu E-STOP</dt><dd id="estop">—</dd></div>
+            <div><dt>Lỗi đang hoạt động</dt><dd id="faults">—</dd></div>
+          </dl>
+        </section>
+      </div>
+    </div>
+    <details class="panel maintenance">
+      <summary>Thử cơ cấu và hiệu chuẩn</summary>
+      <div id="controls" class="controls"></div>
+      <p class="command-feedback" id="maintenance-feedback" role="status"></p>
+    </details>
+  </section>
+  <section id="lich-su" class="view" aria-labelledby="history-title" hidden>
+    <div class="page-heading">
+      <div><h1 id="history-title" tabindex="-1">Lịch sử vận hành</h1><p>Xem sản lượng và sự kiện trong từng buổi chạy.</p></div>
+      <a class="button secondary" id="export" href="/api/history?format=csv">Tải CSV</a>
+    </div>
+    <div class="panel">
+      <div class="history-tools">
+        <div><label for="run-filter">Dữ liệu hiển thị</label><select id="run-filter"><option value="">5 phút gần nhất</option></select></div>
+        <dl class="history-timing" id="history-timing" hidden>
+          <div><dt>Thời lượng buổi</dt><dd id="history-duration">—</dd></div>
+          <div><dt>Thời gian phân loại</dt><dd id="history-sorting">—</dd></div>
+        </dl>
+      </div>
+      <div class="chart">
+        <div class="chart-head"><h2>Số sản phẩm theo lần cập nhật</h2><div class="legend" aria-label="Chú giải"><span class="s">S</span><span class="m">M</span><span class="l">L</span></div></div>
+        <svg id="chart" viewBox="0 0 700 220" role="img" aria-label="Biểu đồ số sản phẩm theo thời gian"></svg>
+        <p class="helper" id="chart-note">Khoảng trống đánh dấu dữ liệu gián đoạn hoặc chưa xác nhận.</p>
+      </div>
+    </div>
+    <section class="panel" aria-labelledby="events-title">
+      <div class="panel-heading"><h2 id="events-title">Sự kiện và lệnh</h2></div>
+      <div class="table-wrap" tabindex="0" aria-label="Bảng nhật ký có thể cuộn">
+        <table><thead><tr><th scope="col">Thời điểm</th><th scope="col">Loại</th><th scope="col">Nội dung</th><th scope="col">Kết quả</th></tr></thead><tbody id="history-rows"><tr><td colspan="4">Đang tải dữ liệu.</td></tr></tbody></table>
+      </div>
     </section>
-
-    <section class="panel count-panel" aria-labelledby="counts-title">
-      <div class="panel-heading"><div><h2 id="counts-title">Sản phẩm vào khay</h2><p id="count-scope">Số đếm cộng dồn từ phiên thiết bị.</p></div></div>
-      <dl class="counts" id="counts"></dl>
-    </section>
   </section>
-
-  <section id="dieu-khien" class="panel" aria-labelledby="control-title">
-    <div class="panel-heading"><div><h2 id="control-title">Điều khiển và bảo trì</h2><p>Tạm dừng phân loại sẽ khóa nhịp gạt mới. Băng tải có thể vẫn chuyển động.</p></div></div>
-    <div id="controls" class="controls"></div>
-    <p class="command-feedback" id="command-feedback" role="status">Kết quả lệnh sẽ hiển thị tại đây.</p>
+  <section id="cau-hinh" class="view" aria-labelledby="config-title" hidden>
+    <div class="page-heading"><div><h1 id="config-title" tabindex="-1">Cấu hình hai trạm</h1><p>Ngưỡng chiều cao tính từ mặt băng. Thời gian đẩy tính bằng mili giây.</p></div></div>
+    <form id="config-form" class="panel">
+      <div class="config-stations">
+        <fieldset class="config-box">
+          <legend>Trạm 1 · <span class="l">Gạt L</span></legend>
+          <div class="config-grid">
+            <div><label for="cfg-l-min">Chiều cao L từ (mm)</label><input id="cfg-l-min" type="number" step="0.1" min="0" max="299" required></div>
+            <div><label for="cfg-l-max">Chiều cao L đến (mm)</label><input id="cfg-l-max" type="number" step="0.1" min="1" max="300" required></div>
+            <div><label for="cfg-s1-on">Thời gian đẩy (ms)</label><input id="cfg-s1-on" type="number" step="1" min="50" max="600" required></div>
+          </div>
+        </fieldset>
+        <fieldset class="config-box">
+          <legend>Trạm 2 · <span class="s">Gạt S</span></legend>
+          <div class="config-grid">
+            <div><label for="cfg-m-min">Chiều cao M từ (mm)</label><input id="cfg-m-min" type="number" step="0.1" min="0" max="299" required></div>
+            <div><label for="cfg-m-max">Chiều cao M đến (mm)</label><input id="cfg-m-max" type="number" step="0.1" min="1" max="300" required></div>
+            <div><label for="cfg-s2-on">Thời gian đẩy (ms)</label><input id="cfg-s2-on" type="number" step="1" min="50" max="600" required></div>
+          </div>
+        </fieldset>
+      </div>
+      <p id="cfg-preview" class="notice">Đang tải cấu hình từ laptop.</p>
+      <div class="config-actions"><button id="cfg-save" type="submit" disabled>Lưu cấu hình</button><span id="cfg-feedback" class="helper" role="status"></span></div>
+    </form>
   </section>
-
-  <section class="panel" aria-labelledby="console-title">
-    <div class="panel-heading"><div><h2 id="console-title">Console Pico</h2><p>200 dòng gần nhất từ cổng USB; lịch sử được lưu trên máy tính khi dashboard đang chạy.</p></div></div>
-    <pre id="console-log" class="console-log" tabindex="0" aria-label="Nhật ký Pico">Chưa có log USB.</pre>
-  </section>
-
-  <section id="lich-su" class="panel" aria-labelledby="history-title">
-    <div class="panel-heading history-heading"><div><h2 id="history-title">Lịch sử vận hành</h2><p>Lọc dữ liệu và xuất báo cáo theo buổi chạy.</p></div><a class="button secondary" id="export" href="/api/history?format=csv">Tải CSV</a></div>
-    <div class="history-tools">
-      <form id="run-form"><label for="run-name">Tên buổi chạy</label><div class="field-row"><input id="run-name" maxlength="80" placeholder="VD. Chạy thử 200 mm/s"><button id="start-run" type="submit">Bắt đầu buổi chạy</button><button id="end-run" type="button" class="secondary" hidden>Kết thúc buổi chạy</button></div></form>
-      <div><label for="run-filter">Dữ liệu hiển thị</label><select id="run-filter"><option value="">5 phút gần nhất</option></select></div>
+  <section id="log-build" class="view" aria-labelledby="log-build-title" hidden>
+    <div class="page-heading"><div><h1 id="log-build-title" tabindex="-1">Log &amp; Build</h1><p>Theo dõi build firmware và nhật ký USB của Pico.</p></div></div>
+    <div class="workspace-grid">
+      <section class="panel build-panel" aria-labelledby="build-title">
+        <div class="panel-heading">
+          <div><h2 id="build-title">Build firmware</h2><p>BangTaiPhanLoai · Pico 2 W</p></div>
+          <button type="button" id="build-start">Build firmware</button>
+        </div>
+        <div class="build-status">
+          <span class="badge neutral" id="build-state" role="status">Chưa build</span>
+          <span class="tabular" id="build-time">—</span>
+        </div>
+        <p id="build-message" class="helper">Tạo file UF2 trên laptop. Có thể build khi chưa cắm Pico.</p>
+        <div class="terminal">
+          <div class="terminal-head"><h3>Log CMake / Ninja</h3><label class="follow-label"><input type="checkbox" id="build-follow" checked> Bám cuối</label></div>
+          <pre id="build-log" tabindex="0" aria-label="Log build firmware">Chờ lệnh build.</pre>
+        </div>
+        <div id="build-output" class="build-output" hidden><code id="build-path"></code><a class="button secondary" id="build-download" download>Tải UF2</a></div>
+      </section>
+      <section class="panel console-panel" aria-labelledby="console-title">
+        <div class="panel-heading"><div><h2 id="console-title">Console Pico</h2><p>200 dòng USB gần nhất</p></div><span id="console-count" class="badge neutral">0 dòng</span></div>
+        <label for="console-filter">Lọc dòng log</label>
+        <input id="console-filter" type="search" placeholder="Ví dụ: TRAM1, CFG, LM393">
+        <div class="terminal">
+          <div class="terminal-head"><h3>USB Serial</h3><label class="follow-label"><input type="checkbox" id="console-follow" checked> Bám cuối</label></div>
+          <pre id="console-log" tabindex="0" aria-label="Nhật ký USB của Pico">Chưa có log USB.</pre>
+        </div>
+        <p id="console-hint" class="helper">Mở với chế độ Pico thật để nhận log qua cổng COM.</p>
+      </section>
     </div>
-    <p id="run-feedback" role="status" class="helper"></p>
-    <div class="chart">
-      <div class="chart-head"><h3>Số sản phẩm xác nhận giữa hai lần cập nhật</h3><div class="legend" aria-label="Chú giải"><span class="s">S</span><span class="m">M</span><span class="l">L</span></div></div>
-      <svg id="chart" viewBox="0 0 700 220" role="img" aria-label="Biểu đồ sản phẩm vào khay theo thời gian"></svg>
-      <p class="helper" id="chart-note">Khoảng trống đánh dấu dữ liệu gián đoạn hoặc chưa xác nhận.</p>
-    </div>
-    <h3>Nhật ký lỗi, lệnh và hiệu chuẩn</h3>
-    <div class="table-wrap" tabindex="0" aria-label="Bảng nhật ký có thể cuộn">
-      <table><thead><tr><th scope="col">Thời điểm</th><th scope="col">Loại</th><th scope="col">Nội dung</th><th scope="col">Kết quả</th></tr></thead><tbody id="history-rows"><tr><td colspan="4">Chưa có dữ liệu.</td></tr></tbody></table>
-    </div>
   </section>
-  <footer>PEGATRON IoT <span>·</span> Điều khiển tại máy luôn được ưu tiên</footer>
 </main>
 <dialog id="wifi-dialog" aria-labelledby="wifi-title">
-  <form method="dialog" class="wifi-head"><h2 id="wifi-title">Wi‑Fi của thiết bị</h2><button class="secondary" value="close">Đóng</button></form>
-  <p id="wifi-source" class="helper">Đang xác định nguồn quét Wi‑Fi…</p>
-  <div class="wifi-tools"><button id="wifi-host-connect" type="button" hidden>Dùng chung Wi‑Fi máy tính</button><button id="wifi-scan" type="button" class="secondary">Quét lại</button><span id="wifi-status" role="status" class="helper"></span></div>
-  <ul id="wifi-list" class="wifi-list" aria-label="Mạng Wi‑Fi tìm thấy"></ul>
+  <form method="dialog" class="wifi-head"><h2 id="wifi-title">Wi-Fi của thiết bị</h2><button class="secondary" value="close">Đóng</button></form>
+  <p id="wifi-source" class="helper">Đang xác định nguồn quét Wi-Fi…</p>
+  <div class="wifi-tools"><button id="wifi-host-connect" type="button" hidden>Dùng chung Wi-Fi máy tính</button><button id="wifi-scan" type="button" class="secondary">Quét lại</button><span id="wifi-status" role="status" class="helper"></span></div>
+  <ul id="wifi-list" class="wifi-list" aria-label="Mạng Wi-Fi tìm thấy"></ul>
   <form id="wifi-form" hidden>
     <label for="wifi-password" id="wifi-target">Mật khẩu</label>
     <div class="field-row"><input id="wifi-password" type="password" autocomplete="off" maxlength="63"><button id="wifi-connect" type="submit">Kết nối</button></div>
@@ -130,4 +195,3 @@
 </dialog>
 </body>
 </html>
-

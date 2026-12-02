@@ -1,10 +1,11 @@
 """PEGATRON localhost dashboard and single-device MQTT bridge."""
+import asyncio
 import hmac
+from ipaddress import IPv4Address
 import json
 import logging
 import os
 import socket
-import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from firmware_build import ACTIVE_STATES, ARTIFACT, PROVISION_TIMEOUT, FirmwareBuilder
 from protocol import (ACTIONS, FRESH_SECONDS, WIFI_SECONDS, Ack, Availability, Command, CommandInput,
                       Event, StrictModel, Telemetry, WifiConnectInput, WifiResult, topic_prefix)
 from storage import Store
@@ -68,10 +70,6 @@ def wall_time():
     return WALL_START + (time.perf_counter() - COUNTER_START)
 
 
-def _c_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def _detect_lan_ipv4() -> str:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -83,39 +81,16 @@ def _detect_lan_ipv4() -> str:
         sock.close()
 
 
-def _provision_local_uf2(ssid: str, password: str, broker_ipv4: str) -> tuple[bool, str]:
-    root = Path(__file__).resolve().parent.parent
-    build_dir = root / "build"
-    ninja = Path.home() / ".pico-sdk" / "ninja" / "v1.13.2" / "ninja.exe"
-    if not build_dir.is_dir() or not ninja.is_file():
-        return False, "BUILD_FAILED"
-    config_path = build_dir / "pegatron_local_config.h"
+def _provision_local_uf2(ssid: str, password: str, broker_ipv4: str,
+                         builder: FirmwareBuilder | None = None) -> tuple[bool, str]:
     try:
-        references = "\n".join(
-            line for line in config_path.read_text(encoding="utf-8").splitlines()
-            if line.startswith("#define PEGATRON_REFERENCE_")
-        )
-        cfg = (
-            "#pragma once\n\n"
-            f'#define PEGATRON_WIFI_SSID "{_c_escape(ssid)}"\n'
-            f'#define PEGATRON_WIFI_PASSWORD "{_c_escape(password)}"\n'
-            f'#define PEGATRON_BROKER_IPV4 "{_c_escape(broker_ipv4)}"\n'
-            '#define PEGATRON_MQTT_PASSWORD ""\n'
-            f"{references}\n"
-        )
-        config_path.write_text(cfg, encoding="utf-8")
-        proc = subprocess.run(
-            [str(ninja), "-C", str(build_dir)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False, "BUILD_FAILED"
-    if proc.returncode != 0:
-        LOG.warning("UF2 build failed: %s", proc.stderr or proc.stdout)
-        return False, "BUILD_FAILED"
-    return True, f"PROVISIONED_UF2:{broker_ipv4}"
+        address = IPv4Address(broker_ipv4)
+    except ValueError:
+        return False, "HOST_IPV4_UNAVAILABLE"
+    if address.is_loopback or address.is_unspecified:
+        return False, "HOST_IPV4_UNAVAILABLE"
+    builder = builder or FirmwareBuilder(Path(__file__).resolve().parent.parent)
+    return builder.provision_wifi(ssid, password, broker_ipv4)
 
 
 class Dashboard:
@@ -126,7 +101,7 @@ class Dashboard:
         self.hardware_control = hardware_control
         self.estop_absent = estop_absent  # Machine has no E-STOP input: null is accepted.
         self.lock = RLock()
-        self.wifi_pending = None  # {request_id, kind, at}. The password is never stored.
+        self.wifi_pending = None  # Request timing only. The password is never stored here.
         self.wifi_last = {"scan": None, "connect": None}
         self.store = Store(path)
         self.received_at, saved = self.store.latest()
@@ -237,7 +212,7 @@ class Dashboard:
     def wifi_state(self):
         with self.lock:
             pending = self.wifi_pending
-            if pending and wall_time() - pending["at"] > WIFI_SECONDS:
+            if pending and wall_time() - pending["at"] > pending["timeout"]:
                 self.wifi_last[pending["kind"]] = {"request_id": pending["request_id"], "ok": False,
                                                    "reason": "TIMEOUT", "ssid": None, "networks": [],
                                                    "at": wall_time()}
@@ -247,7 +222,7 @@ class Dashboard:
                     "host_ssid": None if self.simulated else get_current_windows_ssid(),
                     **self.wifi_last}
 
-    def wifi_send(self, body, kind, publish, allow_offline=False):
+    def wifi_send(self, body, kind, publish, allow_offline=False, timeout=WIFI_SECONDS):
         with self.lock:
             if self.wifi_state()["pending"]:
                 raise HTTPException(409, "WIFI_BUSY")
@@ -257,7 +232,7 @@ class Dashboard:
             payload = {"schema_version": 1, "request_id": request_id, "action": kind, **body}
             if not publish(json.dumps(payload, ensure_ascii=False), "wifi/request"):
                 raise HTTPException(503, "MQTT_SEND_FAILED")
-            self.wifi_pending = {"request_id": request_id, "kind": kind, "at": wall_time()}
+            self.wifi_pending = {"request_id": request_id, "kind": kind, "at": wall_time(), "timeout": timeout}
             return {"request_id": request_id}
 
     def blocked_reason(self, action, station, now):
@@ -294,7 +269,9 @@ class Dashboard:
                     "broker_connected": self.broker_connected, "received_at": self.received_at,
                     "snapshot": sample.model_dump() if sample else None, "controls": controls,
                     "confirmed_per_second": self.store.recent_rate(self.received_at, sample) if online else None,
-                    "active_run": run, "run_counts": self.store.run_totals(run, now, trays)}
+                    "active_run": run, "run_counts": self.store.run_totals(run, now, trays),
+                    "run_elapsed_seconds": max(0, now - run["started_at"]) if run else None,
+                    "run_sorting_seconds": self.store.sorting_seconds(run, now)}
 
     def send(self, request, publish):
         with self.lock:
@@ -384,6 +361,12 @@ def local_write(request: Request):
         raise HTTPException(403, "FOREIGN_ORIGIN")
 
 
+def local_builder(request: Request) -> FirmwareBuilder:
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "LOCAL_BUILD_ONLY")
+    return request.app.state.firmware_builder
+
+
 @asynccontextmanager
 async def lifespan(app):
     device = os.getenv("PEGATRON_DEVICE_ID", "sorter-sim")
@@ -393,10 +376,12 @@ async def lifespan(app):
                           os.getenv("PEGATRON_ESTOP_ABSENT") == "1")
     bridge = Bridge(dashboard)
     app.state.dashboard, app.state.bridge = dashboard, bridge
+    app.state.firmware_builder = FirmwareBuilder(Path(__file__).resolve().parent.parent)
     bridge.thread.start()
     try:
         yield
     finally:
+        app.state.firmware_builder.close()
         bridge.stop.set()
         bridge.thread.join(timeout=4)
         if not bridge.thread.is_alive():
@@ -423,6 +408,52 @@ def logs(request: Request, limit: int = Query(default=200, ge=1, le=1000)):
     dashboard = request.app.state.dashboard
     with dashboard.lock:
         return dashboard.store.recent_logs(limit)
+
+
+@app.get("/api/firmware/build")
+def firmware_build_status(request: Request):
+    return local_builder(request).snapshot()
+
+
+@app.post("/api/firmware/build", status_code=202)
+def firmware_build_start(request: Request):
+    local_write(request)
+    job = local_builder(request).start()
+    if job is None:
+        raise HTTPException(409, "BUILD_RUNNING")
+    return job
+
+
+@app.get("/api/firmware/build/{job_id}/events")
+async def firmware_build_events(job_id: str, request: Request):
+    builder = local_builder(request)
+    if builder.snapshot()["id"] != job_id:
+        raise HTTPException(404, "BUILD_NOT_FOUND")
+
+    async def updates():
+        revision = -1
+        while not await request.is_disconnected():
+            job = builder.snapshot()
+            if job["id"] != job_id:
+                return
+            if job["revision"] != revision:
+                revision = job["revision"]
+                yield f"data: {json.dumps(job, ensure_ascii=False)}\n\n"
+            if job["state"] not in ACTIVE_STATES:
+                return
+            await asyncio.sleep(0.4)
+
+    return StreamingResponse(updates(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/firmware/build/{job_id}/uf2")
+def firmware_artifact(job_id: str, request: Request):
+    builder = local_builder(request)
+    job = builder.snapshot()
+    if job["id"] != job_id or job["state"] != "success" or not builder.artifact.is_file():
+        raise HTTPException(404, "BUILD_ARTIFACT_NOT_FOUND")
+    return FileResponse(builder.artifact, media_type="application/octet-stream", filename=ARTIFACT)
 
 
 @app.get("/api/config")
@@ -492,16 +523,21 @@ def wifi_connect(data: WifiConnectInput, request: Request):
     if dashboard.fresh():
         body = {"ssid": data.ssid, "password": data.password}
         return dashboard.wifi_send(body, "connect", request.app.state.bridge.publish)
-    sent = dashboard.wifi_send({}, "connect", lambda *_: True, allow_offline=True)
+    return queue_wifi_build(request, dashboard, data)
+
+
+def queue_wifi_build(request: Request, dashboard: Dashboard, data: WifiConnectInput):
+    sent = dashboard.wifi_send({}, "connect", lambda *_: True, allow_offline=True, timeout=PROVISION_TIMEOUT)
+    builder = getattr(request.app.state, "firmware_builder", None)
 
     def provision_host():
-        ok, reason = _provision_local_uf2(data.ssid, data.password, _detect_lan_ipv4())
+        ok, reason = _provision_local_uf2(data.ssid, data.password, _detect_lan_ipv4(), builder)
         result = {"schema_version": 1, **sent, "kind": "connect", "ok": ok,
                   "reason": reason, "ssid": data.ssid, "networks": []}
         dashboard.wifi_result(json.dumps(result).encode())
 
     Thread(target=provision_host, daemon=True).start()
-    return sent
+    return {**sent, "timeout": PROVISION_TIMEOUT}
 
 
 @app.post("/api/wifi/connect-host", status_code=202)
@@ -517,16 +553,7 @@ def wifi_connect_host(request: Request):
         validated = WifiConnectInput(ssid=ssid, password=password or "")
     except ValidationError as err:
         raise HTTPException(422, "BAD_CREDENTIALS") from err
-    sent = dashboard.wifi_send({}, "connect", lambda *_: True, allow_offline=True)
-
-    def provision_host():
-        ok, reason = _provision_local_uf2(validated.ssid, validated.password, _detect_lan_ipv4())
-        result = {"schema_version": 1, **sent, "kind": "connect", "ok": ok,
-                  "reason": reason, "ssid": validated.ssid, "networks": []}
-        dashboard.wifi_result(json.dumps(result).encode())
-
-    Thread(target=provision_host, daemon=True).start()
-    return {"request_id": sent["request_id"], "ssid": validated.ssid}
+    return {**queue_wifi_build(request, dashboard, validated), "ssid": validated.ssid}
 
 
 @app.get("/api/runs")
@@ -574,5 +601,6 @@ def history(request: Request, run_id: int | None = None, format: Literal["json",
             filename = f"pegatron-run-{run_id}.csv" if run else "pegatron-recent.csv"
             return StreamingResponse(dashboard.store.export(start, end), media_type="text/csv",
                                      headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-        return {"run": run, "start": start, "end": end, **dashboard.store.history(start, end, limit)}
+        return {"run": run, "start": start, "end": end, "sorting_seconds": dashboard.store.sorting_seconds(run, now),
+                **dashboard.store.history(start, end, limit)}
 

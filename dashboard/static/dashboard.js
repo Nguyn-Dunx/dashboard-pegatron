@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const trays = ["S", "M", "L"];
-const modes = { idle: "Đang tạm dừng", sorting: "Đang phân loại", maintenance: "Bảo trì", fault: "Đã khóa do lỗi" };
+const modes = { idle: "Tạm dừng", sorting: "Đang phân loại", maintenance: "Bảo trì", fault: "Đã khóa do lỗi" };
 const reasons = {
   OFFLINE: "Chưa có kết nối thiết bị đang hoạt động.",
   MONITOR_ONLY: "Máy thật đang ở chế độ chỉ giám sát.",
@@ -21,7 +21,15 @@ const reasons = {
   TOF_UNAVAILABLE_1: "Trạm 1 chưa đọc được cảm biến ToF.",
   TOF_UNAVAILABLE_2: "Trạm 2 chưa đọc được cảm biến ToF.",
   COMMAND_PENDING: "Đang chờ lệnh trước hoàn tất.",
+  ALREADY_SORTING: "Máy đang phân loại.",
   ALREADY_PAUSED: "Phân loại đang tạm dừng.",
+  SORTING_ACTIVE: "Tạm dừng phân loại trước khi thử.",
+  NOT_SUPPORTED: "Firmware hiện tại chưa hỗ trợ thao tác này qua web.",
+  STATION_BUSY: "Trạm đang xử lý một nhịp.",
+  TOF_UNAVAILABLE: "Trạm chưa đọc được cảm biến ToF.",
+  STALE_COMMAND: "Lệnh đến Pico sau thời hạn.",
+  LINK_MISMATCH: "Pico vừa kết nối lại. Chờ dữ liệu mới.",
+  EPOCH_MISMATCH: "Điều kiện điều khiển đã thay đổi.",
   WAITING_ACK: "Đang chờ Pico.",
   ACK_TIMEOUT: "Đã quá thời gian chờ Pico. Hãy kiểm tra trạng thái thực tế.",
   BACKEND_RESTART: "Máy chủ đã khởi động lại trước khi nhận xác nhận.",
@@ -50,6 +58,13 @@ const clock = new Intl.DateTimeFormat("vi-VN", {hour: "2-digit", minute: "2-digi
 const dateTime = new Intl.DateTimeFormat("vi-VN", {dateStyle: "short", timeStyle: "medium", hour12: false});
 const describe = code => reasons[code] || code;
 const value = (n, unit = "") => n == null ? "—" : numbers.format(n) + unit;
+function duration(seconds) {
+  if (!Number.isFinite(seconds)) return "—";
+  const total = Math.max(0, Math.floor(seconds));
+  return [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60]
+    .map(part => String(part).padStart(2, "0")).join(":");
+}
+
 let state = null;
 let requestOffline = false;
 let controlStatus = null;
@@ -57,7 +72,8 @@ let selectedRun = "";
 let runsSignature = "";
 let commandVersion = 0;
 let runSaving = false;
-let renderedLive = null;
+let currentView = "tong-quan";
+let renderedLive = false;
 
 function write(id, text) {
   const node = $(id);
@@ -71,32 +87,34 @@ for (const i of [1, 2]) {
     <article class="station">
       <div class="station-head"><h3>Trạm ${i} · <span class="${targetClass}">Gạt ${targetSize}</span></h3><span class="badge neutral" id="home-${i}">HOME chưa rõ</span></div>
       <dl class="station-values">
-        <div><dt id="measure-label-${i}">Chiều cao</dt><dd class="metric-big" id="height-${i}">—</dd><dd class="sample" id="valid-${i}"></dd></div>
+        <div class="measurement"><dt>Chiều cao đo</dt><dd class="metric-big" id="height-${i}">—</dd><dd class="sample" id="valid-${i}">Chờ mẫu ToF</dd></div>
         <div><dt>Khoảng cách ToF</dt><dd class="metric-sub" id="distance-${i}">—</dd></div>
         <div><dt>Nhịp gạt</dt><dd id="push-${i}">—</dd></div>
         <div><dt>Mốc mặt băng</dt><dd id="reference-${i}">—</dd></div>
       </dl>
-      <div class="meter" aria-hidden="true"><div class="meter-fill meter-${targetClass}" id="meter-${i}"></div></div>
     </article>`);
 }
-for (const [tray, label] of [["S", "Thấp"], ["M", "Trung bình"], ["L", "Cao"]]) {
+for (const [tray, label] of [["S", "Nhỏ"], ["M", "Vừa"], ["L", "Lớn"]]) {
   $("counts").insertAdjacentHTML("beforeend", `
     <div class="tray-card tray-card-${tray}">
       <dt><span class="tray tray-${tray}">${tray}</span>${label}</dt>
       <dd id="tray-${tray}">—</dd>
-      <div class="share-bar" aria-hidden="true"><div class="share-fill share-${tray}" id="share-${tray}"></div></div>
+      <dd class="share-bar" aria-hidden="true"><div class="share-fill share-${tray}" id="share-${tray}"></div></dd>
     </div>`);
 }
 
 const controls = [
-  ["Phân loại tự động", [["ENABLE_SORTING", null], ["PAUSE_SORTING", null]]],
+  [null, [["ENABLE_SORTING", null], ["PAUSE_SORTING", null]]],
   ["Thử cơ cấu gạt", [["TEST_PUSHER", 1], ["TEST_PUSHER", 2]]],
   ["Hiệu chuẩn mốc mặt băng", [["CALIBRATE_TOF", 1], ["CALIBRATE_TOF", 2]]]
 ].flatMap(([title, items]) => {
-  const group = document.createElement("div");
-  group.className = "control-group";
-  group.innerHTML = `<h3>${title}</h3>`;
-  $("controls").append(group);
+  let group = $("sorting-controls");
+  if (title) {
+    group = document.createElement("div");
+    group.className = "control-group";
+    group.innerHTML = `<h3>${title}</h3>`;
+    $("controls").append(group);
+  }
   return items.map(([action, station]) => {
     const row = document.createElement("div");
     row.className = "control-item";
@@ -106,7 +124,7 @@ const controls = [
     help.textContent = reasons.OFFLINE;
     button.type = "button";
     button.disabled = true;
-    button.className = action === "ENABLE_SORTING" ? "" : "secondary";
+    button.className = action === "ENABLE_SORTING" ? "" : action === "PAUSE_SORTING" ? "stop" : "secondary";
     button.textContent = station ? `${actionNames[action]} · Trạm ${station}` : actionNames[action];
     button.setAttribute("aria-describedby", help.id);
     button.addEventListener("click", () => sendCommand(action, station));
@@ -127,7 +145,8 @@ async function api(url, body) {
   } catch {
     throw new Error("NETWORK_ERROR");
   }
-  const data = await response.json();
+  const data = await response.json().catch(() => null);
+  if (!data) throw new Error("NETWORK_ERROR");
   if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Dữ liệu gửi chưa hợp lệ.");
   return data;
 }
@@ -139,19 +158,24 @@ function isLive() {
 function connection() {
   const live = Boolean(isLive());
   const connected = $("connection");
-  connected.className = "badge " + (live ? "good" : "warning");
-  write("connection", live ? "Đang kết nối" : "Mất kết nối");
+  connected.className = "badge " + (live ? "good" : state || requestOffline ? "warning" : "neutral");
+  write("connection", live ? "Thiết bị trực tuyến" : requestOffline ? "Dashboard mất kết nối" :
+    state ? "Thiết bị ngoại tuyến" : "Đang kết nối thiết bị");
+  $("broker-state").className = "badge " + (!state || requestOffline ? "neutral" : state.broker_connected ? "good" : "warning");
+  write("broker-state", !state || requestOffline ? "Broker MQTT" : state.broker_connected ? "Broker đã kết nối" : "Broker mất kết nối");
   $("stale-warning").hidden = live || !state?.snapshot;
   write("rate", live ? value(state?.confirmed_per_second, " sp/s") : "—");
   $("start-run").disabled = !live || Boolean(state?.active_run) || runSaving;
   for (const item of controls) {
-    const rule = state?.controls[item.action];
+    const rule = state?.controls?.[item.action];
     const reason = live ? (item.station ? rule?.[item.station] : rule) : "OFFLINE";
     const busy = controlStatus && (item.action !== "PAUSE_SORTING" || controlStatus === "PAUSE_SORTING");
     item.button.disabled = reason !== null || Boolean(busy);
-    item.help.textContent = reason ? describe(reason) : busy ? reasons.COMMAND_PENDING : "Có thể gửi lệnh.";
+    const detail = reason === "LOCAL_ARM_REQUIRED" && state?.simulated
+      ? "Nhập a rồi Enter trong cửa sổ launcher để cấp quyền lại."
+      : describe(reason);
+    write(item.help.id, reason ? detail : busy ? reasons.COMMAND_PENDING : "Sẵn sàng gửi lệnh.");
   }
-  renderedLive = live;
 }
 
 function renderStatus() {
@@ -160,12 +184,14 @@ function renderStatus() {
   source.hidden = !state;
   source.className = "badge " + (state?.simulated ? "warning" : "neutral");
   write("source", state?.simulated ? "GIẢ LẬP" : state?.device_id || "");
-  const seqText = sample?.seq != null ? ` · Gói #${sample.seq}` : "";
-  write("updated", state?.received_at ? "Cập nhật " + dateTime.format(state.received_at * 1000) + seqText : "Đang chờ dữ liệu thiết bị");
-  write("mode", sample ? modes[sample.mode] : "—");
+  const live = Boolean(isLive());
+  renderedLive = live;
+  write("updated", state?.received_at ? "Dữ liệu lúc " + dateTime.format(state.received_at * 1000) : "Đang chờ dữ liệu thiết bị");
+  write("mode", live && sample ? modes[sample.mode] : state || requestOffline ? "Ngoại tuyến" : "Đang chờ dữ liệu");
   const modeNode = $("mode");
-  modeNode.className = sample ? (sample.mode === "sorting" ? "mode-sorting" : sample.mode === "fault" ? "mode-fault" : "mode-idle") : "";
-  write("estop", sample?.estop == null ? "Chưa có phản hồi" : sample.estop ? "Đang tác động" : "Sẵn sàng");
+  modeNode.className = "mode " + (live && sample ? (sample.mode === "sorting" ? "mode-sorting" :
+    sample.mode === "fault" ? "mode-fault" : "mode-idle") : "mode-offline");
+  write("estop", sample?.estop == null ? "Chưa có dữ liệu" : sample.estop ? "Đang tác động" : "Không tác động");
   write("faults", sample ? sample.faults.map(describe).join(" · ") || "Không có lỗi" : "—");
   $("faults").className = sample?.faults?.length ? "fault-active" : "";
   for (const i of [1, 2]) {
@@ -173,22 +199,17 @@ function renderStatus() {
     const home = station?.home;
     $(`home-${i}`).className = "badge " + (home == null ? "neutral" : home ? "good" : "warning");
     write(`home-${i}`, home == null ? "HOME chưa rõ" : home ? "Đã về HOME" : "Ngoài HOME");
-    const rawOnly = station?.height_mm == null && station?.distance_mm != null;
-    write(`measure-label-${i}`, rawOnly ? "Khoảng cách ToF" : "Chiều cao");
     const displayHeight = station?.height_mm == null ? null : Math.max(0, station.height_mm);
-    const metricVal = rawOnly ? station.distance_mm : displayHeight;
-    write(`height-${i}`, value(metricVal, " mm"));
+    write(`height-${i}`, value(displayHeight, " mm"));
     write(`distance-${i}`, value(station?.distance_mm, " mm"));
-    write(`valid-${i}`, station ? station.sample_valid ? "Mẫu hợp lệ" : "Mẫu không hợp lệ" : "");
+    write(`valid-${i}`, station ? station.sample_valid ? "Mẫu ToF hợp lệ" : "Mẫu ToF không hợp lệ" : "Chờ mẫu ToF");
     write(`push-${i}`, value(station?.push_count));
     write(`reference-${i}`, value(station?.reference_mm, " mm"));
-    const pct = metricVal == null ? 0 : Math.max(0, Math.min(100, (metricVal / 100) * 100));
-    $(`meter-${i}`).style.width = `${pct}%`;
-    const active = Boolean(station?.sample_valid) && (rawOnly ? station.distance_mm < 77 : (station.height_mm ?? 0) > 5);
+    const active = live && station?.sample_valid && displayHeight > (i === 1 ? 10 : 5.5);
     $(`belt-node-${i}`)?.classList.toggle("active", active);
   }
   const run = state?.active_run;
-  write("count-scope", run ? `Số đếm xác nhận từ đầu buổi chạy · ${run.name}` : "Số đếm cộng dồn từ phiên thiết bị.");
+  write("count-scope", run ? `Theo buổi · ${run.name}` : "Cộng dồn theo phiên thiết bị");
   const countMap = run ? state.run_counts : sample?.trays;
   const totalCount = trays.reduce((sum, tray) => sum + (Number(countMap?.[tray]) || 0), 0);
   for (const tray of trays) {
@@ -199,6 +220,14 @@ function renderStatus() {
     const sharePct = totalCount > 0 && n != null ? Math.round((Number(n) / totalCount) * 100) : 0;
     $(`share-${tray}`).style.width = `${sharePct}%`;
   }
+  write("sorting-time", duration(state?.run_sorting_seconds));
+  write("run-time", duration(state?.run_elapsed_seconds));
+  write("timing-basis", run ? (live ? "Ước tính theo dữ liệu Pico" : "Đã dừng cộng thời gian · Mất tín hiệu") : "Chưa mở buổi chạy");
+  write("run-status", run ? "Đang mở" : "Chưa mở");
+  $("run-status").className = "badge " + (run ? "good" : "neutral");
+  $("current-run-name").hidden = !run;
+  write("current-run-name", run?.name || "");
+  $("run-name-field").hidden = Boolean(run);
   $("run-name").disabled = Boolean(run) || runSaving;
   $("start-run").hidden = Boolean(run);
   $("end-run").hidden = !run;
@@ -210,17 +239,20 @@ async function sendCommand(action, station) {
   const version = ++commandVersion;
   controlStatus = action;
   connection();
-  write("command-feedback", reasons.WAITING_ACK);
+  const feedback = station ? "maintenance-feedback" : "command-feedback";
+  write(feedback, reasons.WAITING_ACK);
   try {
     let result = await api("/api/commands", {action, station});
     while (version === commandVersion) {
-      write("command-feedback", `${results[result.state]} · ${describe(result.reason)}`);
+      write(feedback, result.state === "executed" && result.reason === "OK"
+        ? `Pico đã xác nhận lệnh ${actionNames[action].toLocaleLowerCase("vi")}${station ? ` tại trạm ${station}` : ""}.`
+        : `${results[result.state]} · ${describe(result.reason)}`);
       if (result.state !== "pending") break;
       await new Promise(resolve => setTimeout(resolve, 250));
       result = await api(`/api/commands/${result.request_id}`);
     }
   } catch (error) {
-    if (version === commandVersion) write("command-feedback", error.message === "NETWORK_ERROR"
+    if (version === commandVersion) write(feedback, error.message === "NETWORK_ERROR"
       ? `Chưa xác nhận · ${describe(error.message)}` : describe(error.message));
   } finally {
     if (version === commandVersion) {
@@ -295,6 +327,9 @@ function draw(data) {
 
 function renderHistory(data) {
   draw(data);
+  $("history-timing").hidden = !data.run;
+  write("history-duration", data.run ? duration(data.end - data.start) : "—");
+  write("history-sorting", duration(data.sorting_seconds));
   const rows = $("history-rows");
   const entries = [
     ...data.events.map(entry => [entry.at, kinds[entry.kind], entry.station ? `Trạm ${entry.station} · ${describe(entry.message)}` :
@@ -352,7 +387,7 @@ async function runAction(url, data, success) {
     selectedRun = String(run.id);
     $("run-name").value = "";
     write("run-feedback", success);
-    await refreshHistory();
+    await refreshStatus();
   } catch (error) {
     write("run-feedback", describe(error.message));
   } finally {
@@ -373,11 +408,7 @@ $("run-filter").addEventListener("change", event => {
   refreshHistory();
 });
 
-let configDirty = false;
-
-function stationH0(index) {
-  return state?.snapshot?.[`station_${index}`]?.reference_mm ?? 82;
-}
+let savedConfig = null;
 
 function readConfigInputs() {
   const lMin = Number($("cfg-l-min").value);
@@ -398,36 +429,34 @@ function readConfigInputs() {
       station_1_delay_ms: 0,
       station_2_on_ms: Math.round(Number($("cfg-s2-on").value)),
       station_2_delay_ms: 0,
-      min_off_ms: 120,
+      min_off_ms: savedConfig?.min_off_ms ?? 120,
     },
   };
 }
 
+function configIssue({lMin, lMax, mMin, mMax}) {
+  if (!Number.isFinite(lMin) || !Number.isFinite(lMax) || lMin < 0 || lMin >= lMax || lMax > 300)
+    return "Chiều cao L: cận dưới phải nhỏ hơn cận trên và trong khoảng 0–300 mm.";
+  if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin <= 10 || mMin >= mMax || mMax > 300)
+    return "Chiều cao M: firmware yêu cầu cận dưới lớn hơn 10 mm và nhỏ hơn cận trên.";
+  return null;
+}
+
 function updateConfigPreview() {
-  const {lMin, lMax, mMin, mMax} = readConfigInputs();
-  if (!Number.isFinite(lMin) || !Number.isFinite(lMax) || lMin < 0 || lMin >= lMax || lMax > 300) {
-    write("cfg-preview", "Trạm 1 (L): nhập chiều cao hợp lệ 0 ≤ từ < đến ≤ 300 mm.");
+  if (!savedConfig) return;
+  const values = readConfigInputs();
+  const {lMin, lMax, mMin, mMax} = values;
+  const issue = configIssue(values);
+  $("cfg-preview").classList.toggle("invalid", Boolean(issue));
+  if (issue) {
+    write("cfg-preview", issue);
     return;
   }
-  if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin <= 5 || mMin >= mMax || mMax > 300) {
-    write("cfg-preview", "Khoảng M: nhập chiều cao hợp lệ 5 < từ < đến ≤ 300 mm.");
-    return;
-  }
-  const h01 = stationH0(1);
-  const h02 = stationH0(2);
-  const tofLMin = Math.max(0, Math.round((h01 - lMax) * 10) / 10);
-  const tofLMax = Math.max(0, Math.round((h01 - lMin) * 10) / 10);
-  let bandNote = "· M đi thẳng cuối băng.";
-  if (mMax < lMin) {
-    bandNote = `· Khe đệm chống sai số ToF (${numbers.format(mMax)}–${numbers.format(lMin)} mm) đi thẳng không gạt.`;
-  } else if (mMax > lMin) {
-    bandNote = `· Lưu ý: khoảng M và L đang chồng nhau (${numbers.format(lMin)}–${numbers.format(mMax)} mm) — Trạm 1 ưu tiên gạt L trước.`;
-  }
-  write(
-    "cfg-preview",
-    `Trạm 1 gạt L: cao ${numbers.format(lMin)}–${numbers.format(lMax)} mm (ToF ~${numbers.format(tofLMin)}–${numbers.format(tofLMax)} mm theo H0₁=${numbers.format(h01)} mm) · ` +
-    `Trạm 2 gạt S: cao từ 5 mm đến dưới ${numbers.format(mMin)} mm theo H0₂=${numbers.format(h02)} mm ${bandNote}`
-  );
+  let boundary = "M đi thẳng.";
+  if (mMax < lMin) boundary = "Có khe giữa hai khoảng M và L. Số đo trong khe bị coi là ngoài khoảng.";
+  if (mMax > lMin) boundary = "Hai khoảng M và L chồng nhau. Firmware ưu tiên L.";
+  write("cfg-preview", `Trạm 1 gạt L từ ${numbers.format(lMin)} đến ${numbers.format(lMax)} mm. ` +
+    `Trạm 2 gạt S từ 6 mm đến dưới ${numbers.format(mMin)} mm. ${boundary}`);
 }
 
 async function loadConfig() {
@@ -439,36 +468,33 @@ async function loadConfig() {
     $("cfg-m-max").value = cfg.m_max_mm;
     $("cfg-s1-on").value = cfg.station_1_on_ms;
     $("cfg-s2-on").value = cfg.station_2_on_ms;
-    configDirty = false;
+    savedConfig = cfg;
+    $("cfg-save").disabled = false;
+    write("cfg-feedback", "");
     updateConfigPreview();
   } catch (error) {
     write("cfg-feedback", describe(error.message));
   }
 }
 
-$("config-form").addEventListener("input", () => {
-  configDirty = true;
-  updateConfigPreview();
-});
+$("config-form").addEventListener("input", updateConfigPreview);
 $("config-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const {lMin, lMax, mMin, mMax, payload} = readConfigInputs();
-  if (!Number.isFinite(lMin) || !Number.isFinite(lMax) || lMin < 0 || lMin >= lMax || lMax > 300) {
-    write("cfg-feedback", "Lỗi: Khoảng chiều cao Trạm 1 (L) phải thỏa 0 ≤ từ < đến ≤ 300 mm.");
-    return;
-  }
-  if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin < 0 || mMin >= mMax || mMax > 300) {
-    write("cfg-feedback", "Lỗi: Khoảng chiều cao Trạm 2 (M) phải thỏa 0 ≤ từ < đến ≤ 300 mm.");
+  const values = readConfigInputs();
+  const issue = configIssue(values);
+  if (issue) {
+    write("cfg-feedback", issue);
     return;
   }
   $("cfg-save").disabled = true;
   write("cfg-feedback", "Đang lưu cấu hình…");
   try {
-    const res = await api("/api/config", payload);
-    configDirty = false;
+    const res = await api("/api/config", values.payload);
+    savedConfig = res.config;
     write(
       "cfg-feedback",
-      res.published ? "Đã lưu và áp dụng ngay xuống mạch Pico." : "Đã lưu cấu hình (sẽ tự nạp khi mạch kết nối)."
+      res.published ? "Đã lưu trên laptop và gửi MQTT. Kiểm tra [CFG] OK trên Pico để xác nhận."
+        : "Đã lưu trên laptop. Broker chưa nhận cấu hình."
     );
   } catch (error) {
     write("cfg-feedback", describe(error.message));
@@ -477,38 +503,57 @@ $("config-form").addEventListener("submit", async event => {
   }
 });
 
-async function poll() {
-  const started = performance.now();
+let statusVersion = 0;
+async function refreshStatus() {
+  const version = ++statusVersion;
   try {
-    state = await api("/api/status");
+    const latest = await api("/api/status");
+    if (version !== statusVersion) return;
+    state = latest;
     requestOffline = false;
   } catch {
+    if (version !== statusVersion) return;
     requestOffline = true;
   }
   renderStatus();
-  updateConfigPreview();
+}
+
+async function poll() {
+  const started = performance.now();
+  await refreshStatus();
   setTimeout(poll, Math.max(150, 1000 - (performance.now() - started)));
 }
 
 new ResizeObserver(() => {
-  if (chartData) draw(chartData);
+  if (chartData && currentView === "lich-su") draw(chartData);
 }).observe($("chart"));
-loadConfig();
-poll();
-refreshHistory();
-async function refreshConsole() {
-  try {
-    const lines = await api("/api/logs?limit=200");
-    const log = $("console-log");
-    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 30;
-    log.textContent = lines.length ? lines.map(line => `[${new Date(line.at * 1000).toLocaleString()}] ${line.message}`).join("\n") : "Chưa có log USB.";
-    if (follow) log.scrollTop = log.scrollHeight;
-  } catch { /* Existing contents remain available while the server reconnects. */ }
+
+const views = Array.from(document.querySelectorAll(".view"));
+const viewLinks = Array.from(document.querySelectorAll("[data-view]"));
+function showView(focusHeading = false) {
+  const requested = location.hash.slice(1);
+  if (requested === "main") return;
+  currentView = views.some(view => view.id === requested) ? requested : "tong-quan";
+  for (const view of views) view.hidden = view.id !== currentView;
+  for (const link of viewLinks) {
+    if (link.hash === "#" + currentView) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  if (focusHeading) {
+    $(currentView).querySelector("h1").focus({preventScroll: true});
+    window.scrollTo(0, 0);
+  }
+  if (currentView === "lich-su") refreshHistory();
+  if (currentView === "cau-hinh" && !savedConfig) loadConfig();
+  document.dispatchEvent(new CustomEvent("pegatron:view", {detail: currentView}));
 }
-refreshConsole();
-setInterval(refreshConsole, 2000);
-setInterval(refreshHistory, 3000);
+window.addEventListener("hashchange", () => showView(true));
+showView();
+poll();
 setInterval(() => {
-  if (Boolean(isLive()) !== renderedLive) connection();
-}, 150);
+  if (currentView === "lich-su" && !document.hidden) refreshHistory();
+}, 3000);
+setInterval(() => {
+  if (Boolean(isLive()) !== renderedLive) renderStatus();
+}, 250);
 

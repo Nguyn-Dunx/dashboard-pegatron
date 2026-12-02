@@ -15,7 +15,10 @@
     BAD_CREDENTIALS: "Tên mạng hoặc mật khẩu không hợp lệ (mật khẩu 8–63 ký tự).",
     WIFI_FAILED: "Không vào được mạng này, kiểm tra mật khẩu. Thiết bị đã quay về mạng cũ.",
     BROKER_UNREACHABLE: "Vào được mạng nhưng không thấy broker MQTT. Máy tính phải cùng mạng này. Thiết bị đã quay về mạng cũ.",
-    BUILD_FAILED: "Không build được file BangTaiPhanLoai.uf2. Kiểm tra thư mục build.",
+    BUILD_FAILED: "Không tạo được UF2. Mở Log & Build để xem lỗi.",
+    BUILD_RUNNING: "Đã có một lượt build đang chạy. Xem Log & Build.",
+    HOST_IPV4_UNAVAILABLE: "Chưa xác định được IPv4 của laptop cho broker. Kiểm tra kết nối Wi‑Fi.",
+    BUILD_TIMEOUT: "Chưa nhận được kết quả tạo UF2. Mở Log & Build để kiểm tra.",
     HOST_WIFI_NOT_CONNECTED: "Máy tính chưa kết nối Wi‑Fi để dùng chung.",
     TIMEOUT: "Chưa nhận được phản hồi. Nếu thiết bị đã đổi mạng, đưa máy tính sang cùng mạng rồi quét lại."
   };
@@ -36,7 +39,7 @@
   }
 
   // Waits for the device's answer to one request (scan or connect).
-  async function waitFor(kind, requestId, seconds) {
+  async function waitFor(kind, requestId, seconds, timeoutReason = "TIMEOUT") {
     const end = Date.now() + seconds * 1000;
     while (Date.now() < end) {
       await new Promise(resolve => setTimeout(resolve, 700));
@@ -45,7 +48,7 @@
       const result = state[kind];
       if (result && result.request_id === requestId) return result;
     }
-    return {ok: false, reason: "TIMEOUT"};
+    return {ok: false, reason: timeoutReason};
   }
 
   function render(networks) {
@@ -88,7 +91,7 @@
   function showConnectResult(result, ssidLabel) {
     if (result.ok && typeof result.reason === "string" && result.reason.startsWith("PROVISIONED_UF2:")) {
       const ip = result.reason.slice("PROVISIONED_UF2:".length);
-      say(`Đã lưu Wi‑Fi “${result.ssid || ssidLabel}” (broker ${ip}:1883) vào build/BangTaiPhanLoai.uf2. Chép file .uf2 vào Pico để kết nối chung Wi‑Fi.`);
+      say(`Đã tạo build-dashboard/BangTaiPhanLoai.uf2 cho “${result.ssid || ssidLabel}” (broker ${ip}:1883). Tải UF2 trong Log & Build rồi nạp vào Pico.`);
     } else {
       say(result.ok ? `Đã kết nối “${result.ssid || ssidLabel}” và lưu vào thiết bị.` : text[result.reason] || result.reason);
     }
@@ -146,8 +149,8 @@
       ? "Đang lưu cấu hình Wi‑Fi và tạo file BangTaiPhanLoai.uf2…"
       : "Đang chuyển mạng. Thiết bị sẽ ngoại tuyến vài giây…");
     try {
-      const {request_id} = await call("/api/wifi/connect", {ssid: selected, password: $("wifi-password").value});
-      const result = await waitFor("connect", request_id, 45);
+      const {request_id, timeout} = await call("/api/wifi/connect", {ssid: selected, password: $("wifi-password").value});
+      const result = await waitFor("connect", request_id, timeout ? timeout + 5 : 45, timeout ? "BUILD_TIMEOUT" : "TIMEOUT");
       showConnectResult(result, selected);
       if (result.ok) {
         form.hidden = true;
@@ -164,8 +167,8 @@
     setBusy(true);
     say("Đang lấy Wi‑Fi máy tính đang dùng và tạo file BangTaiPhanLoai.uf2…");
     try {
-      const {request_id, ssid} = await call("/api/wifi/connect-host", {});
-      const result = await waitFor("connect", request_id, 45);
+      const {request_id, ssid, timeout} = await call("/api/wifi/connect-host", {});
+      const result = await waitFor("connect", request_id, timeout ? timeout + 5 : 45, timeout ? "BUILD_TIMEOUT" : "TIMEOUT");
       showConnectResult(result, ssid || "máy tính");
       if (result.ok) {
         form.hidden = true;

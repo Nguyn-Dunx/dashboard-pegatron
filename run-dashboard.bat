@@ -1,65 +1,46 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 
 set "DASHBOARD_DIR=%~dp0dashboard"
-set "PYTHON=%DASHBOARD_DIR%\.venv\Scripts\python.exe"
+set "VENV_DIR=%DASHBOARD_DIR%\.venv"
+set "PYTHON=%VENV_DIR%\Scripts\python.exe"
+
+if /I "%~1"=="--help" (
+    echo Usage: run-dashboard.bat [--sim ^| --pico] [--com COM6] [--no-browser]
+    echo Chay khong tham so de chon che do.
+    exit /b 0
+)
 
 if not exist "%PYTHON%" (
-    echo Chua tim thay moi truong Python cua dashboard.
-    echo Hay chay cac lenh sau mot lan trong PowerShell:
-    echo   cd /d "%DASHBOARD_DIR%"
-    echo   python -m venv .venv
-    echo   .\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
-    pause
-    exit /b 1
+    echo Dang tao moi truong Python 3.12...
+    call :create_venv
+    if errorlevel 1 goto :setup_error
 )
 
 "%PYTHON%" -c "import fastapi, uvicorn, paho.mqtt.client, amqtt" >nul 2>&1
 if errorlevel 1 (
-    echo Thieu goi phu thuoc cho dashboard.
-    echo Hay chay lenh sau mot lan trong PowerShell:
-    echo   cd /d "%DASHBOARD_DIR%"
-    echo   .\.venv\Scripts\python.exe -m pip install -r requirements-test.txt
-    pause
-    exit /b 1
+    echo Dang cai goi phu thuoc cho dashboard...
+    "%PYTHON%" -m pip install -r "%DASHBOARD_DIR%\requirements-test.txt"
+    if errorlevel 1 goto :setup_error
 )
 
-rem Reuse an existing dashboard so repeated clicks do not launch duplicates.
-"%PYTHON%" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/status', timeout=2).close()" >nul 2>&1
-if not errorlevel 1 (
-    echo Dashboard da chay. Dang mo lai trang web hien tai.
-    start "" "http://127.0.0.1:8000"
-    exit /b 0
-)
+set "PYTHONUTF8=1"
+"%PYTHON%" "%DASHBOARD_DIR%\launch.py" %*
+set "DASHBOARD_EXIT=%errorlevel%"
+if not "%DASHBOARD_EXIT%"=="0" pause
+exit /b %DASHBOARD_EXIT%
 
-if /I "%~1"=="--sim" (
-    set "PEGATRON_DEVICE_ID=sorter-sim"
-    set "PEGATRON_HARDWARE_CONTROL=0"
-    set "PEGATRON_ESTOP_ABSENT=0"
-    start "PEGATRON MQTT Broker" /D "%DASHBOARD_DIR%" "%PYTHON%" broker\dev_broker.py
-    start "PEGATRON Dashboard" /D "%DASHBOARD_DIR%" "%PYTHON%" -m uvicorn app:app --host 127.0.0.1 --port 8000
-    start "PEGATRON Simulator" /D "%DASHBOARD_DIR%" "%PYTHON%" simulator.py --interactive
+:create_venv
+py -3.12 -m venv "%VENV_DIR%" >nul 2>&1
+if not errorlevel 1 exit /b 0
+python -c "import sys; raise SystemExit(sys.version_info[:2] != (3,12))" >nul 2>&1
+if errorlevel 1 exit /b 1
+python -m venv "%VENV_DIR%"
+exit /b %errorlevel%
 
-    echo Dashboard dang chay o che do gia lap --sim. Khong dong ba cua so broker, dashboard va simulator.
-    echo De dung, nhan Ctrl+C trong tung cua so.
-) else (
-    set "PEGATRON_DEVICE_ID=pico-01"
-    set "PEGATRON_HARDWARE_CONTROL=1"
-    set "PEGATRON_ESTOP_ABSENT=0"
-    start "PEGATRON MQTT Broker (LAN)" /D "%DASHBOARD_DIR%" "%PYTHON%" broker\dev_broker.py --bind 0.0.0.0
-    start "PEGATRON Dashboard (pico-01)" /D "%DASHBOARD_DIR%" "%PYTHON%" -m uvicorn app:app --host 0.0.0.0 --port 8000
-    start "PEGATRON USB Console (COM6)" /D "%DASHBOARD_DIR%" "%PYTHON%" serial_bridge.py --logs-only --port COM6 --device pico-01
-
-    echo Dashboard dang chay o che do phan cung that pico-01. USB Console su dung COM6 de thu log.
-    echo Dong USB Console truoc khi su dung Serial Monitor hoac nap firmware. Doi COM6 trong file nay neu can.
-)
-
-rem Wait for the application, not an arbitrary startup delay.
-"%PYTHON%" -c "import time,urllib.request; exec('for _ in range(30):\n try:\n  urllib.request.urlopen(\"http://127.0.0.1:8000/api/status\", timeout=1).close(); break\n except OSError: time.sleep(1)\nelse: raise SystemExit(1)')" >nul 2>&1
-if errorlevel 1 (
-    echo Khong mo duoc dashboard sau 30 giay. Kiem tra cua so PEGATRON Dashboard va cong 8000.
-    pause
-    exit /b 1
-)
-start "" "http://127.0.0.1:8000"
-endlocal
+:setup_error
+echo.
+echo Khong cai dat duoc dashboard. Kiem tra Python 3.12 va ket noi Internet cho lan cai dau.
+echo Xem docs\huong-dan-dashboard.md de cai thu cong.
+pause
+exit /b 1

@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from protocol import COMMAND_SECONDS, TRAYS
+from protocol import COMMAND_SECONDS, FRESH_SECONDS, TRAYS
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -146,6 +146,25 @@ class Store:
         row = self.db.execute("""SELECT SUM(dS) S, SUM(dM) M, SUM(dL) L FROM samples
             WHERE at>? AND at<=?""", (run["started_at"], run["ended_at"] or now)).fetchone()
         return {tray: (row[tray] or 0) if current[tray] is not None else None for tray in TRAYS}
+
+    def sorting_seconds(self, run, now):
+        if not run:
+            return None
+        # Only accumulate intervals bracketed by samples on the same live session.
+        row = self.db.execute("""WITH observed AS (
+            SELECT at, boot_id, gap,
+                   LAG(at) OVER sample_order AS previous_at,
+                   LAG(boot_id) OVER sample_order AS previous_boot,
+                   LAG(json_extract(payload, '$.mode')) OVER sample_order AS previous_mode
+            FROM samples WHERE at >= :start - :fresh AND at <= :end
+            WINDOW sample_order AS (ORDER BY id)
+        )
+        SELECT COALESCE(SUM(at - MAX(previous_at, :start)), 0)
+        FROM observed
+        WHERE at > :start AND gap = 0 AND boot_id = previous_boot AND previous_mode = 'sorting'
+          AND at > previous_at AND at - previous_at < :fresh""",
+            {"start": run["started_at"], "end": run["ended_at"] or now, "fresh": FRESH_SECONDS}).fetchone()
+        return round(row[0], 2)
 
     def recent_rate(self, latest_at, latest):
         before = self.db.execute("""SELECT id, at FROM samples WHERE boot_id=? AND at<=?

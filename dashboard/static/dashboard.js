@@ -437,8 +437,8 @@ function readConfigInputs() {
 function configIssue({lMin, lMax, mMin, mMax}) {
   if (!Number.isFinite(lMin) || !Number.isFinite(lMax) || lMin < 0 || lMin >= lMax || lMax > 300)
     return "Chiều cao L: cận dưới phải nhỏ hơn cận trên và trong khoảng 0–300 mm.";
-  if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin <= 10 || mMin >= mMax || mMax > 300)
-    return "Chiều cao M: firmware yêu cầu cận dưới lớn hơn 10 mm và nhỏ hơn cận trên.";
+  if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin <= 5 || mMin >= mMax || mMax > 300)
+    return "Chiều cao M: firmware yêu cầu cận dưới lớn hơn 5 mm và nhỏ hơn cận trên.";
   return null;
 }
 
@@ -456,7 +456,7 @@ function updateConfigPreview() {
   if (mMax < lMin) boundary = "Có khe giữa hai khoảng M và L. Số đo trong khe bị coi là ngoài khoảng.";
   if (mMax > lMin) boundary = "Hai khoảng M và L chồng nhau. Firmware ưu tiên L.";
   write("cfg-preview", `Trạm 1 gạt L từ ${numbers.format(lMin)} đến ${numbers.format(lMax)} mm. ` +
-    `Trạm 2 gạt S từ 6 mm đến dưới ${numbers.format(mMin)} mm. ${boundary}`);
+    `Trạm 2 gạt S từ 5 mm đến dưới ${numbers.format(mMin)} mm. ${boundary}`);
 }
 
 async function loadConfig() {

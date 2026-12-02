@@ -1,4 +1,4 @@
-# Loaded by the hardware firmware patch. Credentials stay in the local build.
+# Generate the firmware network settings in the local build directory.
 foreach(key WIFI_SSID WIFI_PASSWORD BROKER_IPV4 MQTT_PASSWORD)
     set(value "$ENV{PEGATRON_${key}}")
     if(value MATCHES "[\r\n]")
@@ -8,6 +8,19 @@ foreach(key WIFI_SSID WIFI_PASSWORD BROKER_IPV4 MQTT_PASSWORD)
     string(REPLACE "\"" "\\\"" value "${value}")
     set(PEGATRON_${key} "${value}")
 endforeach()
+
+string(STRIP "$ENV{PEGATRON_MQTT_PORT}" PEGATRON_BROKER_PORT)
+if(PEGATRON_BROKER_PORT STREQUAL "")
+    set(PEGATRON_BROKER_PORT 1883)
+endif()
+if(NOT PEGATRON_BROKER_PORT MATCHES "^[1-9][0-9]*$" OR PEGATRON_BROKER_PORT GREATER 65535)
+    message(FATAL_ERROR "PEGATRON_MQTT_PORT must be an integer between 1 and 65535")
+endif()
+
+# A saved Wi-Fi selection belongs to the network profile of the UF2 that created it.
+string(SHA256 profile_hash
+       "${PEGATRON_WIFI_SSID}\n${PEGATRON_WIFI_PASSWORD}\n${PEGATRON_BROKER_IPV4}\n${PEGATRON_BROKER_PORT}")
+string(SUBSTRING "${profile_hash}" 0 16 PEGATRON_WIFI_PROFILE_ID)
 
 foreach(station 1 2)
     set(key "PEGATRON_REFERENCE_${station}_MM")

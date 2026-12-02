@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import Dashboard, app, _provision_local_uf2
+from app import Dashboard, app, _detect_lan_ipv4, _provision_local_uf2
 from protocol import Ack, Availability, Telemetry
 from serial_bridge import SerialState
 
@@ -68,9 +69,18 @@ class SerialBridgeTests(unittest.TestCase):
         self.assertTrue(st.parse_line("[TRAM2] TEST: servo day (2500 us)"))
         self.assertEqual(st.stations[2]["push_count"], 1)
 
-    def test_wifi_provision_preserves_calibrated_references(self):
-        for existing_build in (False, True):
-            with self.subTest(existing_build=existing_build), tempfile.TemporaryDirectory() as tmp:
+    def test_wifi_provision_prefers_the_windows_adapter_unless_ip_is_configured(self):
+        with patch("app.get_current_windows_wifi_ipv4", return_value="192.168.1.55") as local_wifi:
+            with patch.dict(os.environ, {"PEGATRON_BROKER_IPV4": "192.168.1.60"}):
+                self.assertEqual(_detect_lan_ipv4(), "192.168.1.60")
+                local_wifi.assert_not_called()
+            with patch.dict(os.environ, {"PEGATRON_BROKER_IPV4": ""}):
+                self.assertEqual(_detect_lan_ipv4(), "192.168.1.55")
+
+    def test_wifi_provision_preserves_calibrated_references_and_broker_port(self):
+        for existing_build, broker_port in ((False, "1883"), (True, "2883")):
+            with self.subTest(existing_build=existing_build, broker_port=broker_port), \
+                    tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 config = root / "build" / "pegatron_local_config.h"
                 references = "#define PEGATRON_REFERENCE_1_MM 107\n#define PEGATRON_REFERENCE_2_MM 106\n"
@@ -84,17 +94,20 @@ class SerialBridgeTests(unittest.TestCase):
                 def build_step(builder, job, command, env, deadline):
                     self.assertIn("-DENABLE_WIFI=1", env["CXXFLAGS"])
                     self.assertEqual(env["PEGATRON_BROKER_IPV4"], "192.168.1.55")
+                    self.assertEqual(env["PEGATRON_MQTT_PORT"], broker_port)
                     if command[0] == "cmake":
                         expected = ["-DPEGATRON_REFERENCE_1_MM=107", "-DPEGATRON_REFERENCE_2_MM=106"]
                         self.assertEqual(command[1:], expected if existing_build else [])
                     else:
                         (Path(command[1]) / "BangTaiPhanLoai.uf2").write_bytes(b"test UF2")
 
-                with patch("app.__file__", str(root / "dashboard" / "app.py")), \
+                endpoint = "192.168.1.55" if broker_port == "1883" else "192.168.1.55:2883"
+                with patch.dict(os.environ, {"PEGATRON_MQTT_PORT": broker_port}), \
+                        patch("app.__file__", str(root / "dashboard" / "app.py")), \
                         patch("firmware_build.build_commands", side_effect=fake_commands), \
                         patch("firmware_build.FirmwareBuilder._run", autospec=True, side_effect=build_step):
                     self.assertEqual(_provision_local_uf2("Test Wi-Fi", "test-password", "192.168.1.55"),
-                                     (True, "PROVISIONED_UF2:192.168.1.55"))
+                                     (True, f"PROVISIONED_UF2:{endpoint}"))
                 self.assertTrue((root / "build-dashboard" / "BangTaiPhanLoai.uf2").is_file())
                 if existing_build:
                     self.assertEqual(config.read_text(encoding="utf-8"), references)
@@ -216,8 +229,9 @@ class SerialBridgeTests(unittest.TestCase):
                         patch.object(app.state, "bridge", SimpleNamespace(publish=fake_pub), create=True):
                     http = TestClient(app, base_url="http://127.0.0.1")
                     default_cfg = http.get("/api/config").json()
-                    self.assertEqual(default_cfg["l_min_mm"], 22.0)
-                    self.assertEqual(default_cfg["m_max_mm"], 20.0)
+                    self.assertEqual((default_cfg["l_min_mm"], default_cfg["l_max_mm"]), (28.0, 100.0))
+                    self.assertEqual((default_cfg["m_min_mm"], default_cfg["m_max_mm"]), (18.0, 28.0))
+                    self.assertEqual((default_cfg["station_1_on_ms"], default_cfg["station_2_on_ms"]), (300, 300))
 
                     bad = http.post("/api/config", json={**default_cfg, "l_min_mm": 50, "l_max_mm": 40})
                     self.assertEqual(bad.status_code, 422)

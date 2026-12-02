@@ -1236,9 +1236,12 @@ static void networkWorker()
 {
     const pegatron_settings settings = {
         "pico-01", PEGATRON_WIFI_SSID, PEGATRON_WIFI_PASSWORD, PEGATRON_BROKER_IPV4,
-        "pico-01", PEGATRON_MQTT_PASSWORD, 1883, &command_queue, &ack_queue};
+        "pico-01", PEGATRON_MQTT_PASSWORD, PEGATRON_BROKER_PORT, PEGATRON_WIFI_PROFILE_ID,
+        &command_queue, &ack_queue};
     if (!pegatron_monitor_init(&settings))
     {
+        printf("[NET] Khoi tao Wi-Fi/MQTT that bai. Broker=%s:%u\n",
+               settings.broker_ipv4, (unsigned)settings.mqtt_port);
         while (true)
             sleep_ms(1000);
     }
@@ -1669,6 +1672,10 @@ int main()
         queue_init(&ack_queue, sizeof(pegatron_ack), 4);
         flash_safe_execute_core_init(); // Lets core 1 save Wi-Fi credentials to flash.
         multicore_launch_core1_with_stack(networkWorker, network_stack, sizeof network_stack);
+    }
+    else
+    {
+        printf("[NET] Wi-Fi tam tat: %s\n", ENABLE_WIFI ? "UF2 chua co SSID" : "ENABLE_WIFI=0");
     }
     uint32_t last_print = 0, last_snapshot = 0;
 

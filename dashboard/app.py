@@ -24,7 +24,8 @@ from firmware_build import ACTIVE_STATES, ARTIFACT, PROVISION_TIMEOUT, FirmwareB
 from protocol import (ACTIONS, FRESH_SECONDS, WIFI_SECONDS, Ack, Availability, Command, CommandInput,
                       Event, StrictModel, Telemetry, WifiConnectInput, WifiResult, topic_prefix)
 from storage import Store
-from windows_wifi import get_current_windows_ssid, get_current_windows_wifi, scan_windows_networks
+from windows_wifi import (get_current_windows_ssid, get_current_windows_wifi, get_current_windows_wifi_ipv4,
+                          scan_windows_networks)
 
 LOG = logging.getLogger("pegatron")
 STATIC = Path(__file__).with_name("static")
@@ -32,13 +33,13 @@ MESSAGES = {"telemetry": Telemetry, "availability": Availability, "events": Even
 WALL_START = time.time()
 COUNTER_START = time.perf_counter()
 DEFAULT_STATION_CONFIG = {
-    "l_min_mm": 22.0,
+    "l_min_mm": 28.0,
     "l_max_mm": 100.0,
-    "m_min_mm": 7.0,
-    "m_max_mm": 20.0,
-    "station_1_on_ms": 220,
+    "m_min_mm": 18.0,
+    "m_max_mm": 28.0,
+    "station_1_on_ms": 300,
     "station_1_delay_ms": 0,
-    "station_2_on_ms": 220,
+    "station_2_on_ms": 300,
     "station_2_delay_ms": 0,
     "min_off_ms": 120,
 }
@@ -71,6 +72,12 @@ def wall_time():
 
 
 def _detect_lan_ipv4() -> str:
+    configured = os.getenv("PEGATRON_BROKER_IPV4", "").strip()
+    if configured:
+        return configured
+    wifi_address = get_current_windows_wifi_ipv4()
+    if wifi_address:
+        return wifi_address
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
@@ -87,7 +94,7 @@ def _provision_local_uf2(ssid: str, password: str, broker_ipv4: str,
         address = IPv4Address(broker_ipv4)
     except ValueError:
         return False, "HOST_IPV4_UNAVAILABLE"
-    if address.is_loopback or address.is_unspecified:
+    if address.is_loopback or address.is_unspecified or address.is_link_local or address.is_multicast:
         return False, "HOST_IPV4_UNAVAILABLE"
     builder = builder or FirmwareBuilder(Path(__file__).resolve().parent.parent)
     return builder.provision_wifi(ssid, password, broker_ipv4)
@@ -549,8 +556,10 @@ def wifi_connect_host(request: Request):
     ssid, password = get_current_windows_wifi()
     if not ssid:
         raise HTTPException(409, "HOST_WIFI_NOT_CONNECTED")
+    if password is None:
+        raise HTTPException(409, "HOST_WIFI_PASSWORD_UNAVAILABLE")
     try:
-        validated = WifiConnectInput(ssid=ssid, password=password or "")
+        validated = WifiConnectInput(ssid=ssid, password=password)
     except ValidationError as err:
         raise HTTPException(422, "BAD_CREDENTIALS") from err
     return {**queue_wifi_build(request, dashboard, validated), "ssid": validated.ssid}

@@ -1,21 +1,21 @@
 # Dashboard điều khiển băng tải
 
-Dashboard là trang web chạy trên laptop, theo dõi và điều khiển băng tải qua Wi‑Fi. Mã nguồn nằm ở thư mục `dashboard/`, firmware Pico nằm ở `main.cpp` và `dashboard/firmware/`.
+Dashboard là trang web chạy trên laptop, theo dõi và điều khiển băng tải qua Wi‑Fi. Mã nguồn nằm ở thư mục `dashboard/`, firmware Pico nằm ở `main.cpp` và `dashboard/firmware/`. Các bước chạy `run-dashboard.bat`, nạp UF2 và đổi mạng có trong [hướng dẫn sử dụng dashboard](huong-dan-dashboard.md).
 
 ## 1. Cơ chế hoạt động
 
 ```
-Trình duyệt ──HTTP──► FastAPI (app.py) ──MQTT──► Mosquitto ◄──MQTT── Pico 2 W
- localhost:8000        + SQLite lưu lịch sử      laptop:1883        (lõi 1: mạng)
+Trình duyệt ──HTTP──► FastAPI (app.py) ──MQTT──► Broker ◄──MQTT── Pico 2 W
+ localhost:8000        + SQLite lưu lịch sử     laptop:1883       (lõi 1: mạng)
                                                                      │ hàng đợi
-                                                                   Pico lõi 0: ToF + solenoid
+                                                                   Pico lõi 0: ToF, servo, relay
 ```
 
-- **Pico lõi 0** chạy thuật toán phân loại cũ (đọc ToF, kích solenoid). Lõi này là nơi duy nhất đụng vào GPIO.
+- **Pico lõi 0** đọc ToF và nút vật lý, phân loại, điều khiển servo và relay băng tải.
 - **Pico lõi 1** chạy Wi‑Fi và MQTT. Nó nhận một bản sao trạng thái 100 ms/lần từ lõi 0 qua hàng đợi, gửi lên broker mỗi giây (và ngay khi chế độ/lỗi đổi).
-- **Broker Mosquitto** chuyển tin giữa Pico và backend. ACL giới hạn mỗi tài khoản chỉ được đọc/ghi đúng topic của nó.
+- **Broker MQTT** chuyển tin giữa Pico và backend. Launcher chạy aMQTT. Nếu triển khai Mosquitto riêng, ACL giới hạn topic theo tài khoản.
 - **Backend FastAPI** kiểm tra từng gói tin theo `dashboard/protocol.py`, lưu vào SQLite (`dashboard/data/<device>.sqlite3`), phục vụ giao diện và chuyển lệnh của bạn xuống Pico.
-- **Mạng chỉ là kênh đề nghị.** Pico tự kiểm tra lại mọi lệnh trước khi làm. Mất Wi‑Fi không làm băng tải dừng hoạt động đang chạy; mất Wi‑Fi cũng không thể bắt Pico kích solenoid.
+- Pico kiểm tra trạng thái máy và điều kiện từ nút vật lý trước khi thực hiện lệnh. START/STOP/E‑STOP tại máy hoạt động khi mạng gián đoạn.
 
 ### Topic MQTT (`pegatron/v1/pico-01/…`)
 
@@ -34,24 +34,26 @@ Trình duyệt ──HTTP──► FastAPI (app.py) ──MQTT──► Mosquitt
 
 | Nút | Lệnh | Pico làm gì | Từ chối khi |
 | --- | --- | --- | --- |
-| Bật phân loại | `ENABLE_SORTING` | Cho phép kích solenoid theo logic cũ | `ALREADY_SORTING` |
-| Tạm dừng phân loại | `PAUSE_SORTING` | Nhả solenoid ngay, xóa hàng đợi trễ, vẫn đo ToF | `ALREADY_PAUSED` |
-| Thử bộ đẩy 1/2 | `TEST_PUSHER` | Một xung 500 ms như bình thường | đang phân loại (`SORTING_ACTIVE`), ToF lỗi, trạm bận |
+| Bật phân loại | `ENABLE_SORTING` | Bật chế độ phân loại và relay băng tải khi điều kiện tại máy cho phép | `ALREADY_SORTING`, `STOP_ACTIVE`, `ESTOP_ACTIVE` |
+| Tạm dừng phân loại | `PAUSE_SORTING` | Đưa máy về tạm dừng, nhả relay, xóa hàng đợi gạt | `ALREADY_PAUSED` |
+| Thử bộ đẩy 1/2 | `TEST_PUSHER` | Chạy thử một lần servo tại trạm | đang phân loại (`SORTING_ACTIVE`), ToF lỗi, trạm bận, STOP/E‑STOP tác động |
 | Hiệu chỉnh ToF | `CALIBRATE_TOF` | Chưa hỗ trợ trên firmware C++ | luôn `NOT_SUPPORTED` |
 
-Pico **bật phân loại ngay khi khởi động** như firmware gốc. Tạm dừng chỉ chặn việc kích mới, không tắt nguồn băng tải. Muốn thử bộ đẩy phải tạm dừng trước.
+Pico khởi động với phân loại tạm dừng (`AUTO_START_ON_BOOT=0`). Tạm dừng phân loại trước khi thử bộ đẩy.
 
 ### Các lớp kiểm tra một lệnh đi qua
 
 1. Trình duyệt → backend: chỉ nhận cùng origin, host `localhost`/`127.0.0.1`.
 2. Backend: telemetry còn mới (≤ 3 s), không bị khóa, quyền nút đang là `OK`, không có lệnh cùng loại đang chờ.
-3. Broker: chỉ `dashboard` được ghi `command`, chỉ `pico-01` được đọc.
+3. Với cấu hình Mosquitto ở mục 3.2, ACL cấp quyền ghi `command` cho `dashboard` và quyền nhận cho `pico-01`.
 4. Pico lõi mạng: đúng `link_id` của phiên MQTT hiện tại, `control_epoch` khớp, lệnh không cũ quá 5 s theo uptime Pico, không trùng `request_id` đã xử lý.
 5. Pico lõi điều khiển: kiểm tra lại quyền theo trạng thái thật rồi mới làm, sau đó gửi `ack` kèm chế độ đọc lại sau khi làm.
 
 Nếu `ack` không về trong 5 s, lệnh hiển thị là không xác nhận. Đừng bấm lặp; xem trạng thái thật trên băng tải/Serial.
 
 ## 3. Kết nối từ đầu
+
+Mục 3.1–3.4 dành cho triển khai Mosquitto riêng. Chế độ `run-dashboard.bat --pico` có broker aMQTT đi kèm. [Thao tác trên laptop Windows](huong-dan-dashboard.md#1-mở-dashboard)
 
 ### 3.1 Cài đặt một lần
 
@@ -83,18 +85,19 @@ mosquitto -c broker/mosquitto.conf -v
 
 ### 3.3 Build và nạp firmware
 
-Từ thư mục gốc của repo, đặt thông tin Wi‑Fi trong phiên PowerShell (không ghi vào mã, nhưng sẽ nằm trong file build nên không chia sẻ file `.uf2`):
+Từ thư mục gốc của repo, đặt thông số Wi‑Fi và broker trong phiên PowerShell dùng để chạy CMake. Đặt `PEGATRON_MQTT_PASSWORD` theo tài khoản Pico khi build CMake trực tiếp. Nếu build trong dashboard, đặt mật khẩu đó qua `PEGATRON_FIRMWARE_MQTT_PASSWORD`. [Lệnh build bằng CMake](../dashboard/firmware/README.md#build-nạp-và-đổi-mạng)
 
 ```powershell
 $env:PEGATRON_WIFI_SSID = '<tên Wi-Fi>'
 $env:PEGATRON_WIFI_PASSWORD = '<mật khẩu Wi-Fi>'
 $env:PEGATRON_BROKER_IPV4 = '<IPv4 laptop>'
+$env:PEGATRON_MQTT_PORT = '1883'
 $env:PEGATRON_MQTT_PASSWORD = '<mật khẩu pico-01 đã tạo ở 3.2>'
 ```
 
 Chạy task **Compile Project** của VS Code (hoặc `cmake -S . -B build -G Ninja -DPICO_BOARD=pico2_w` rồi `cmake --build build`). Giữ BOOTSEL, cắm Pico, chép `build/BangTaiPhanLoai.uf2` vào ổ đĩa mới. Nếu `PEGATRON_WIFI_SSID` để trống, firmware chạy như bản cũ, không dùng mạng.
 
-Giá trị mặt băng trống (để hiện chiều cao phôi) tùy chọn: thêm `-DPEGATRON_REFERENCE_1_MM=<mm> -DPEGATRON_REFERENCE_2_MM=<mm>`. Mặc định 0 là chưa xác nhận, giao diện hiện khoảng cách ToF.
+Nếu đã đo mặt băng trống, có thể cấu hình `-DPEGATRON_REFERENCE_1_MM=<mm> -DPEGATRON_REFERENCE_2_MM=<mm>`. Khi thiếu mốc, firmware hiệu chỉnh lúc khởi động.
 
 ### 3.4 Chạy backend và mở web
 
@@ -102,24 +105,23 @@ Giá trị mặt băng trống (để hiện chiều cao phôi) tùy chọn: th�
 cd dashboard
 $env:PEGATRON_DEVICE_ID = 'pico-01'
 $env:PEGATRON_MQTT_HOST = '<IPv4 laptop>'
+$env:PEGATRON_MQTT_PORT = '1883'
 $env:PEGATRON_MQTT_USER = 'dashboard'
 $env:PEGATRON_MQTT_PASSWORD = '<mật khẩu dashboard>'
 $env:PEGATRON_HARDWARE_CONTROL = '1'   # cho phép gửi lệnh tới máy thật
-$env:PEGATRON_ESTOP_ABSENT = '1'       # máy này không có đầu vào E-STOP
+$env:PEGATRON_ESTOP_ABSENT = '0'       # máy có đầu vào E-STOP
 .\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Mở <http://127.0.0.1:8000>. Dấu hiệu nối thành công: LED trên Pico nháy 0,5 s, trang hiện **Trực tuyến**, số liệu ToF cập nhật mỗi giây.
+Khi kết nối thành công, trang hiện **Thiết bị trực tuyến** và cập nhật số liệu ToF. [Mở dashboard](http://127.0.0.1:8000/)
 
 | Biến môi trường | Ý nghĩa |
 | --- | --- |
 | `PEGATRON_DEVICE_ID` | `pico-01` cho máy thật, `sorter-sim` (mặc định) cho giả lập |
 | `PEGATRON_MQTT_HOST` / `PORT` / `USER` / `PASSWORD` | Địa chỉ và tài khoản broker |
 | `PEGATRON_HARDWARE_CONTROL` | `1` mới cho gửi lệnh tới máy thật; mặc định chỉ giám sát |
-| `PEGATRON_ESTOP_ABSENT` | `1` chấp nhận trạng thái E‑STOP “không có” (máy chưa có nút dừng khẩn) |
+| `PEGATRON_ESTOP_ABSENT` | `0` cho máy hiện tại, backend yêu cầu firmware báo trạng thái E‑STOP |
 | `PEGATRON_DB` | Tệp SQLite riêng |
-
-> **An toàn:** `PEGATRON_ESTOP_ABSENT=1` nghĩa là dashboard không có tín hiệu dừng khẩn nào để kiểm tra. Hãy giữ công tắc ngắt nguồn solenoid ngoài máy trong tầm tay khi thử lệnh `TEST_PUSHER`.
 
 ### 3.5 Thử không cần phần cứng
 
@@ -139,23 +141,22 @@ Luồng chạy qua MQTT, topic `pegatron/v1/pico-01/wifi/request` (web → Pico)
 
 1. Quét: Pico quét ngay cả khi đang online, trả tối đa 12 mạng mạnh nhất, mỗi tên một dòng.
 2. Kết nối: Pico nhớ mạng cũ, rời mạng, vào mạng mới rồi nối lại MQTT. Trong lúc này thiết bị ngoại tuyến vài giây.
-3. Chỉ khi **MQTT online trên mạng mới** (tối đa 25 giây) Pico mới lưu tên mạng và mật khẩu vào flash (sector cuối) rồi báo thành công. Từ lần khởi động sau Pico dùng mạng đã lưu thay cho mạng ghi lúc build.
+3. Chỉ khi **MQTT online trên mạng mới** (tối đa 25 giây) Pico mới lưu tên mạng và mật khẩu vào flash (sector cuối). Pico giữ lựa chọn này qua các lần khởi động. Khi nạp UF2 có SSID, mật khẩu Wi‑Fi hoặc broker IP/cổng khác, firmware dùng thiết lập của UF2 mới.
 4. Nếu sai mật khẩu (`WIFI_FAILED`) hoặc vào được mạng nhưng không thấy broker (`BROKER_UNREACHABLE`), Pico quay về mạng cũ và báo lỗi lên web. Flash không bị ghi.
 
 **Điều kiện:**
-- Pico phải đang online để nhận yêu cầu. Lần đầu vẫn cần build firmware với `PEGATRON_WIFI_SSID` đúng một mạng nào đó (mục 3.3).
-- Laptop phải ở **cùng mạng mới** và broker phải nghe trên IP laptop trong mạng đó, nếu không Pico không thấy broker. IP laptop có thể khác giữa các mạng, khi đó cần sửa `PEGATRON_BROKER_IPV4` rồi build lại (IP broker chưa đổi được từ web).
+- Đổi qua MQTT cần Pico đang online và truy cập được cùng địa chỉ broker từ mạng mới. Khi SSID hoặc địa chỉ broker đổi, có thể tạo UF2 mới ngay từ dashboard. [Các bước đổi mạng](huong-dan-dashboard.md#4-đổi-sang-mạng-wi-fi-khác)
 - Chỉ WPA/WPA2‑PSK và mạng mở. Không hỗ trợ WPA3‑only hoặc mạng doanh nghiệp.
 - Mật khẩu đi qua MQTT không mã hóa trong LAN và lưu nguyên văn trong flash Pico. Backend không ghi mật khẩu vào SQLite hay log.
 - Lúc lưu, flash tạm dừng lõi điều khiển vài chục ms. Nên tạm dừng phân loại trước khi đổi mạng.
-- Khi chạy giả lập, nút Wi‑Fi dùng mạng giả. Mật khẩu `wrong-pass` luôn báo lỗi để thử giao diện.
+- Chế độ giả lập quét các mạng từ Windows.
 
 ## 5. Dùng dashboard
 
 1. Bắt đầu một **buổi chạy** (đặt tên) để số S/M/L và lịch sử được ghi theo buổi.
-2. **Bật phân loại**. Khi phôi M/L bị gạt, số lần gạt của trạm tăng.
+2. **Bật phân loại**. Trạm 1 gạt L, trạm 2 gạt S, M đi thẳng.
 3. **Tạm dừng phân loại** để dừng gạt; tải CSV của buổi chạy khi xong.
-4. Quy ước đếm: phôi S không bị gạt ở trạm nào, bản firmware hiện chưa có cảm biến khay nên cột khay S/M/L hiện “chưa xác nhận”. Số trạm 1/2 là số lần kích solenoid.
+4. Số khay S/M/L lấy từ luồng đếm của firmware. Số lần gạt theo trạm lấy từ lượt tác động servo.
 
 ## 6. Xử lý sự cố
 
@@ -163,7 +164,7 @@ Luồng chạy qua MQTT, topic `pegatron/v1/pico-01/wifi/request` (web → Pico)
 | --- | --- |
 | Web báo **Ngoại tuyến**, LED Pico nháy | Sai SSID/mật khẩu, laptop và Pico khác mạng, Firewall chặn 1883, broker vẫn nghe `127.0.0.1` |
 | Pico online nhưng nút xám `MONITOR_ONLY` | Chưa đặt `PEGATRON_HARDWARE_CONTROL=1` |
-| Nút xám `ESTOP_UNKNOWN` | Chưa đặt `PEGATRON_ESTOP_ABSENT=1` |
+| Nút xám `ESTOP_UNKNOWN` | Firmware đang chạy chưa gửi trạng thái E‑STOP. Kiểm tra phiên bản UF2 và telemetry. |
 | Lệnh bị `STALE_COMMAND` | Lệnh đến Pico sau hơn 5 s (theo uptime Pico) vì mạng trễ; bấm lại |
 | Lệnh `LINK_MISMATCH` | Pico vừa nối lại MQTT; đợi telemetry mới rồi bấm lại |
 | Không có `ack`, lệnh không xác nhận | Pico chưa subscribe `command` (ACL sai: kiểm tra `broker/acl` và khởi động lại Mosquitto) |
@@ -172,8 +173,8 @@ Luồng chạy qua MQTT, topic `pegatron/v1/pico-01/wifi/request` (web → Pico)
 
 ## 7. Giới hạn đã biết
 
-- Firmware chưa có đầu vào E‑STOP, HOME hoặc cảm biến khay, các trường này hiện `null`.
-- Chưa có hiệu chỉnh ToF từ web; mặt băng trống đặt lúc build.
+- HOME chưa có cảm biến xác nhận. Số đếm khay do firmware tính theo luồng phân loại.
+- Hiệu chỉnh ToF diễn ra lúc khởi động hoặc dùng mốc mặt băng đã đo và cấu hình lúc build.
 - MQTT chạy TCP thuần trong mạng LAN riêng, mật khẩu nằm trong file firmware. Không dùng trên mạng công cộng.
 - Khoảng 100 ms trễ giữa trạng thái thật và telemetry; `ack` mang chế độ đọc lại ngay sau khi làm.
 - Chưa thử trên phần cứng thật trong phiên này; build đã qua, logic lệnh chưa chạy trên Pico.

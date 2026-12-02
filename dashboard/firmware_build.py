@@ -85,13 +85,17 @@ class FirmwareBuilder:
         return None
 
     def provision_wifi(self, ssid: str, password: str, broker_ipv4: str) -> tuple[bool, str]:
+        broker_port = os.getenv("PEGATRON_MQTT_PORT", "").strip() or "1883"
         started = self._start({"PEGATRON_WIFI_SSID": ssid, "PEGATRON_WIFI_PASSWORD": password,
-                               "PEGATRON_BROKER_IPV4": broker_ipv4})
+                               "PEGATRON_BROKER_IPV4": broker_ipv4, "PEGATRON_MQTT_PORT": broker_port})
         if started is None:
             return False, "BUILD_RUNNING"
         job, worker = started
         worker.join()
-        return (True, f"PROVISIONED_UF2:{broker_ipv4}") if job.state == "success" else (False, job.message[:256])
+        if job.state != "success":
+            return False, job.message[:256]
+        endpoint = broker_ipv4 if broker_port == "1883" else f"{broker_ipv4}:{broker_port}"
+        return True, f"PROVISIONED_UF2:{endpoint}"
 
     def _start(self, wifi: dict[str, str] | None = None):
         with self.lock:

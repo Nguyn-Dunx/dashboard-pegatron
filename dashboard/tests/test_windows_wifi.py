@@ -1,11 +1,20 @@
 import ctypes as ct
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from windows_wifi import Interface, Network, Notification, scan_windows_networks
+from windows_wifi import Interface, Network, Notification, get_current_windows_wifi, scan_windows_networks
 
 
 class WindowsWifiTests(unittest.TestCase):
+    def test_only_an_open_profile_can_provision_without_a_saved_key(self):
+        with patch("windows_wifi.get_current_windows_ssid", return_value="Test Wi-Fi"), \
+                patch("windows_wifi.subprocess.run") as run:
+            for auth, password in (("WPA2-Personal", None), ("Open", "")):
+                with self.subTest(auth=auth):
+                    run.return_value = SimpleNamespace(returncode=0, stdout=f"    Authentication : {auth}\n")
+                    self.assertEqual(get_current_windows_wifi(), ("Test Wi-Fi", password))
+
     def test_native_scan_deduplicates_uses_security_and_frees_buffers(self):
         def native_list(items, item_type):
             buffer = ct.create_string_buffer(8 + len(items) * ct.sizeof(item_type))

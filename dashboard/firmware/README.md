@@ -1,35 +1,33 @@
 # Tích hợp Pico 2 W với dashboard
 
-Bản vá `BangTaiPhanLoai.patch` (đã áp vào `main.cpp`/`CMakeLists.txt` của repo này; chỉ là bản gốc chỉ-giám-sát, không gồm phần nhận lệnh) áp dụng lên commit `dccb6b9a135ae1bd279986946bd68fcdd159f9a8` của [BangTaiPhanLoai](https://github.com/Tran-Huu-Dat/BangTaiPhanLoai/tree/dccb6b9a135ae1bd279986946bd68fcdd159f9a8). Bản C++ dùng hai VL53L1X trên I²C0/I²C1 và ngõ ra solenoid GP10/GP11. Bản vá giữ thuật toán và tham số hiện có. Tác vụ mạng chạy trên lõi 1 và đọc bản sao trạng thái qua hàng đợi bốn phần tử. Đếm nhịp gạt tại lệnh kích GPIO, riêng với số phát hiện vật và số xác nhận vào khay.
+Build firmware từ thư mục gốc của repo. Bản tích hợp dùng hai ToF VL53L1X, servo ở hai trạm và cụm nút START/STOP/E‑STOP với relay GP26 theo nhánh `pegeatron/tung/02/12`. Lõi 0 điều khiển máy. Lõi 1 xử lý kết nối Wi‑Fi và MQTT và nhận bản sao trạng thái qua hàng đợi. [Mã firmware](../../main.cpp) · [Nút nhấn và relay](../../control_panel.h)
 
-Repo này không cung cấp đầu vào HOME, E‑STOP, cảm biến khay hoặc mạch cho phép điều khiển tại máy trong firmware C++. Các trường tương ứng hiện chưa xác nhận. Khi chưa đo mốc mặt băng, giao diện hiển thị khoảng cách ToF. Chu kỳ đo 40 ms và thời lượng gạt 2 giây/giới hạn 5 giây trong repo là cấu hình phần cứng hiện có. Các giá trị này chưa qua kiểm chứng theo mốc 200/250 mm/s của thuyết minh.
+`BangTaiPhanLoai.patch` lưu bản tích hợp giám sát thế hệ đầu. Hướng dẫn build bên dưới dùng mã nguồn đã tích hợp sẵn trong repo này.
 
-## Chuẩn bị và build bản giám sát
+## Build, nạp và đổi mạng
 
-Cài Pico SDK 2.3.1 có các submodule CYW43/lwIP, CMake, Ninja và toolchain ARM. Bản sao BangTaiPhanLoai trong thư mục pegatron đã có nhánh iot-monitor và bản vá. Vào thư mục đó và chạy từ dòng cấu hình PICO_SDK_PATH. Nếu cần tạo bản sao mới, thực hiện đầy đủ các lệnh dưới đây tại thư mục chứa cả `pegatron-iot` và bản sao repo phần cứng:
+Trên Windows, dùng `run-dashboard.bat --pico` rồi tạo UF2 trong **Wi‑Fi** hoặc **Log & Build**. [Hướng dẫn nạp và đổi mạng Wi‑Fi](../../docs/huong-dan-dashboard.md)
+
+Có thể build trực tiếp bằng Pico SDK 2.3.1 có CYW43/lwIP, toolchain ARM, CMake và Ninja. Chạy trong thư mục gốc của repo.
 
 ```powershell
-git clone https://github.com/Tran-Huu-Dat/BangTaiPhanLoai.git
-Set-Location BangTaiPhanLoai
-git checkout -b iot-monitor dccb6b9a135ae1bd279986946bd68fcdd159f9a8
-git apply --check ../pegatron-iot/firmware/BangTaiPhanLoai.patch
-git apply ../pegatron-iot/firmware/BangTaiPhanLoai.patch
-
 $env:PICO_SDK_PATH = '<thư mục Pico SDK>'
-$env:PEGATRON_WIFI_SSID = '<SSID Wi-Fi demo>'
-$env:PEGATRON_WIFI_PASSWORD = '<mật khẩu Wi-Fi>'
-$env:PEGATRON_BROKER_IPV4 = '<IPv4 laptop>'
-$env:PEGATRON_MQTT_PASSWORD = '<mật khẩu broker cho pico-01>'
-cmake -S . -B build-iot -G Ninja -DPICO_BOARD=pico2_w
-cmake --build build-iot
+$env:PEGATRON_WIFI_SSID = '<tên Wi-Fi 2,4 GHz>'
+$pegatronWifiKey = Read-Host 'Mật khẩu Wi-Fi' -AsSecureString
+$env:PEGATRON_WIFI_PASSWORD = [System.Net.NetworkCredential]::new('', $pegatronWifiKey).Password
+$env:PEGATRON_BROKER_IPV4 = '<IPv4 LAN của broker>'
+$env:PEGATRON_MQTT_PORT = '1883'
+$env:PEGATRON_MQTT_PASSWORD = ''
+cmake -S . -B build -G Ninja -DPICO_BOARD=pico2_w
+cmake --build build
 ```
 
-Nếu repo phần cứng nằm chỗ khác, truyền thêm `-DPEGATRON_IOT_DIR=<đường dẫn pegatron-iot>`. Khi đã đo mặt băng trống ở từng trạm, có thể truyền `-DPEGATRON_REFERENCE_1_MM=<mm>` và `-DPEGATRON_REFERENCE_2_MM=<mm>` trong bước configure. Giá trị mặc định 0 giữ chiều cao ở trạng thái chưa xác nhận. Mật khẩu nằm trong tệp header được tạo ở thư mục build và có thể đọc được từ file firmware. Giữ các tệp đó trong nhóm vận hành.
+`PEGATRON_MQTT_PASSWORD` ở bước CMake là mật khẩu broker của tài khoản `pico-01`. Để trống nếu dùng aMQTT từ launcher. Khi build bằng dashboard, đặt cùng giá trị qua `PEGATRON_FIRMWARE_MQTT_PASSWORD` để tách tài khoản Pico và backend. CMake tạo `pegatron_local_config.h` trong thư mục build.
 
-File đầu ra là `build-iot/BangTaiPhanLoai.uf2`. Lưu bản UF2 đang dùng để khôi phục. Thử bản mới trên bàn với ngõ ra công suất tách tải, sau đó đối chiếu khoảng cách và nhịp gạt với log USB, kiểm tra tắt/bật broker rồi mới ghép lên máy.
+File đầu ra của các lệnh trên là `build/BangTaiPhanLoai.uf2`. Có thể thêm `-DPEGATRON_REFERENCE_1_MM=<mm>` và `-DPEGATRON_REFERENCE_2_MM=<mm>` khi configure nếu đã đo mốc mặt băng. Nếu thiếu mốc, firmware hiệu chỉnh lúc khởi động. Giữ file UF2 và header được tạo trong nhóm vận hành vì có chứa mật khẩu.
 
 ## MQTT v1
 
 Topic gốc là `pegatron/v1/pico-01/`. Định dạng chính xác, đơn vị và trường bắt buộc được định nghĩa trong `../protocol.py`. Thiết bị phát `availability` QoS 1 retain, đăng ký Last Will offline cùng `link_id`. Telemetry dùng QoS 0 không retain, gửi khoảng một lần mỗi giây và khi chế độ/lỗi đổi. Các sự kiện dùng QoS 1 không retain. `boot_id` thay đổi khi Pico khởi động và `link_id` thay đổi khi MQTT kết nối lại.
 
-Firmware nhận lệnh `ENABLE_SORTING`, `PAUSE_SORTING` và `TEST_PUSHER` trên `command`, xác thực `link_id`, `control_epoch`, tuổi lệnh (≤ 5 s theo uptime) và chống lặp `request_id` ở lõi mạng, rồi chuyển qua hàng đợi sang lõi điều khiển. Lõi điều khiển kiểm tra lại quyền theo trạng thái thật, tác động, rồi gửi `ack` kèm chế độ đọc lại. `CALIBRATE_TOF` trả `NOT_SUPPORTED`. Backend cần `PEGATRON_HARDWARE_CONTROL=1` và, vì firmware chưa có đầu vào E‑STOP, `PEGATRON_ESTOP_ABSENT=1`. Xem hướng dẫn đầy đủ ở [docs/dashboard.md](../../docs/dashboard.md).
+Firmware nhận lệnh `ENABLE_SORTING`, `PAUSE_SORTING` và `TEST_PUSHER` trên `command`, xác thực `link_id`, `control_epoch`, tuổi lệnh (≤ 5 s theo uptime) và chống lặp `request_id` ở lõi mạng, rồi chuyển qua hàng đợi sang lõi điều khiển. Lõi điều khiển kiểm tra nút vật lý và trạng thái máy, sau đó trả `ack` kèm chế độ đọc lại. `CALIBRATE_TOF` trả `NOT_SUPPORTED`. Launcher ở chế độ Pico thật đặt `PEGATRON_HARDWARE_CONTROL=1` và `PEGATRON_ESTOP_ABSENT=0`. [Tài liệu điều khiển và MQTT](../../docs/dashboard.md)

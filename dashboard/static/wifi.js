@@ -20,6 +20,7 @@
     HOST_IPV4_UNAVAILABLE: "Chưa xác định được IPv4 của laptop cho broker. Kiểm tra kết nối Wi‑Fi.",
     BUILD_TIMEOUT: "Chưa nhận được kết quả tạo UF2. Mở Log & Build để kiểm tra.",
     HOST_WIFI_NOT_CONNECTED: "Máy tính chưa kết nối Wi‑Fi để dùng chung.",
+    HOST_WIFI_PASSWORD_UNAVAILABLE: "Windows chưa cung cấp khóa Wi‑Fi. Chọn mạng trong danh sách rồi nhập mật khẩu trực tiếp.",
     TIMEOUT: "Chưa nhận được phản hồi. Nếu thiết bị đã đổi mạng, đưa máy tính sang cùng mạng rồi quét lại."
   };
   let selected = null, busy = false, source = null;
@@ -90,8 +91,9 @@
 
   function showConnectResult(result, ssidLabel) {
     if (result.ok && typeof result.reason === "string" && result.reason.startsWith("PROVISIONED_UF2:")) {
-      const ip = result.reason.slice("PROVISIONED_UF2:".length);
-      say(`Đã tạo build-dashboard/BangTaiPhanLoai.uf2 cho “${result.ssid || ssidLabel}” (broker ${ip}:1883). Tải UF2 trong Log & Build rồi nạp vào Pico.`);
+      const endpoint = result.reason.slice("PROVISIONED_UF2:".length);
+      const broker = endpoint.includes(":") ? endpoint : `${endpoint}:1883`;
+      say(`Đã tạo build-dashboard/BangTaiPhanLoai.uf2 cho “${result.ssid || ssidLabel}” (broker ${broker}). Tải UF2 trong Log & Build rồi nạp vào Pico.`);
     } else {
       say(result.ok ? `Đã kết nối “${result.ssid || ssidLabel}” và lưu vào thiết bị.` : text[result.reason] || result.reason);
     }

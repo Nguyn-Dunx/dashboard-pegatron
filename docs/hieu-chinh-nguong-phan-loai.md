@@ -1,6 +1,6 @@
 # Hiệu chỉnh ngưỡng phân loại theo số đo thực tế
 
-Các giá trị dưới đây áp dụng cho bản firmware Pico 2 W hiệu chỉnh ngày 01/12/2026. Trạm 1 đẩy vật L, trạm 2 đẩy vật S, vật M đi thẳng. [Cấu hình firmware](../main.cpp#L137)
+Tài liệu này ghi lại số đo và thiết lập của bản thử ngày 01/12/2026. Firmware nhánh `pegeatron/tung/02/12` dùng mốc dự phòng 89 mm, tự đo mặt băng khi khởi động nếu thiếu mốc đã cấu hình và bắt đầu dải L ở 28 mm. Đọc các mốc thực tế từ log `[TRAM1]` và `[TRAM2]` trước khi hiệu chỉnh trên máy. [Cấu hình firmware hiện tại](../main.cpp#L103)
 
 ## H0 và chiều cao vật
 

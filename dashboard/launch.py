@@ -47,6 +47,8 @@ def main():
     device = "pico-01" if physical else "sorter-sim"
     web_port = int(os.getenv("PEGATRON_WEB_PORT", "8000"))
     mqtt_port = int(os.getenv("PEGATRON_MQTT_PORT", "1883"))
+    if not (1 <= web_port <= 65535 and 1 <= mqtt_port <= 65535):
+        raise ValueError("PEGATRON_WEB_PORT và PEGATRON_MQTT_PORT phải nằm trong khoảng 1–65535.")
     url = f"http://127.0.0.1:{web_port}"
     current = probe(url)
     if current:

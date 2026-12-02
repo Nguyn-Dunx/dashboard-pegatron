@@ -59,6 +59,7 @@ typedef struct {
     const char *mqtt_user;
     const char *mqtt_password;
     uint16_t mqtt_port;
+    uint64_t wifi_profile_id;
     queue_t *commands;         // pegatron_command, monitor -> control core.
     queue_t *acks;             // pegatron_ack, control core -> monitor.
 } pegatron_settings;

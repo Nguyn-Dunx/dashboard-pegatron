@@ -6,6 +6,7 @@
 
 #include "lwip/apps/mqtt.h"
 #include "lwip/ip_addr.h"
+#include "lwip/netif.h"
 #include "hardware/flash.h"
 #include "pico/cyw43_arch.h"
 #include "pico/flash.h"
@@ -134,12 +135,18 @@ static bool token_ok(const char *text);
 // A switch is only committed once MQTT is online on the new network; otherwise the
 // previous network is restored so the device is never stranded by a typo.
 // ---------------------------------------------------------------------------
-#define CRED_MAGIC 0x50474D31u
+#define CRED_MAGIC 0x50474D32u
 #define CRED_OFFSET (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
 #define MAX_NETS 12
 #define SWITCH_TIMEOUT_MS 25000
 
-typedef struct { uint32_t magic; char ssid[33]; char pass[65]; } credentials_blob;
+typedef struct {
+    uint32_t magic;
+    uint64_t profile_id;
+    char ssid[33];
+    char pass[65];
+} credentials_blob;
+_Static_assert(sizeof(credentials_blob) <= FLASH_PAGE_SIZE, "Wi-Fi credentials must fit in one flash page");
 typedef struct { char ssid[33]; int16_t rssi; bool secure; } scan_entry;
 enum { W_IDLE, W_SCAN, W_SWITCH, W_REVERT };
 
@@ -158,7 +165,7 @@ static void flash_write_page(void *page) {
 static void save_credentials(void) {
     uint8_t page[FLASH_PAGE_SIZE];
     memset(page, 0xFF, sizeof page);
-    credentials_blob blob = {.magic = CRED_MAGIC};
+    credentials_blob blob = {.magic = CRED_MAGIC, .profile_id = settings.wifi_profile_id};
     snprintf(blob.ssid, sizeof blob.ssid, "%s", cur_ssid);
     snprintf(blob.pass, sizeof blob.pass, "%s", cur_pass);
     memcpy(page, &blob, sizeof blob);
@@ -166,13 +173,15 @@ static void save_credentials(void) {
     flash_safe_execute(flash_write_page, page, 1000);
 }
 
-static void load_credentials(void) {
+static bool load_credentials(void) {
     credentials_blob blob;
     memcpy(&blob, (const void *)(XIP_BASE + CRED_OFFSET), sizeof blob);
-    if (blob.magic != CRED_MAGIC || memchr(blob.ssid, 0, sizeof blob.ssid) == NULL ||
-        memchr(blob.pass, 0, sizeof blob.pass) == NULL || !blob.ssid[0]) return;
+    if (blob.magic != CRED_MAGIC || blob.profile_id != settings.wifi_profile_id ||
+        memchr(blob.ssid, 0, sizeof blob.ssid) == NULL ||
+        memchr(blob.pass, 0, sizeof blob.pass) == NULL || !blob.ssid[0]) return false;
     memcpy(cur_ssid, blob.ssid, sizeof cur_ssid);
     memcpy(cur_pass, blob.pass, sizeof cur_pass);
+    return true;
 }
 
 static void json_escape(char *out, size_t size, const char *text) {
@@ -429,6 +438,31 @@ static void connection_changed(mqtt_client_t *connection, void *arg, mqtt_connec
     connecting = online = false;
     sub_stage = 0;
     announce = status == MQTT_CONNECT_ACCEPTED;
+    printf("[MQTT] broker=%s:%u state=%s status=%d\n", settings.broker_ipv4,
+           (unsigned)settings.mqtt_port, announce ? "CONNECTED" : "DISCONNECTED", (int)status);
+}
+
+static const char *wifi_status_name(int status) {
+    switch (status) {
+    case CYW43_LINK_DOWN: return "DOWN";
+    case CYW43_LINK_JOIN: return "JOINING";
+    case CYW43_LINK_NOIP: return "WAIT_DHCP";
+    case CYW43_LINK_UP: return "UP";
+    case CYW43_LINK_FAIL: return "FAILED";
+    case CYW43_LINK_NONET: return "SSID_UNAVAILABLE";
+    case CYW43_LINK_BADAUTH: return "AUTH_FAILED";
+    default: return "UNKNOWN";
+    }
+}
+
+static void report_wifi_status(int status) {
+    static int last_status = 100;
+    if (last_status == status) return;
+    last_status = status;
+    char ip[16] = "0.0.0.0";
+    if (status == CYW43_LINK_UP)
+        ip4addr_ntoa_r(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]), ip, sizeof ip);
+    printf("[WIFI] ssid=\"%s\" state=%s ipv4=%s\n", settings.ssid, wifi_status_name(status), ip);
 }
 
 bool pegatron_monitor_init(const pegatron_settings *config) {
@@ -457,9 +491,12 @@ bool pegatron_monitor_init(const pegatron_settings *config) {
     snprintf(wifi_result_topic, sizeof wifi_result_topic, "pegatron/v1/%s/wifi/result", settings.device_id);
     snprintf(cur_ssid, sizeof cur_ssid, "%s", config->ssid);
     snprintf(cur_pass, sizeof cur_pass, "%s", config->wifi_password);
-    load_credentials();  // A network chosen on the dashboard wins over the build-time one.
+    const bool uses_saved_wifi = load_credentials();
     settings.ssid = cur_ssid;
     settings.wifi_password = cur_pass;
+    printf("[NET] device=%s wifi_source=%s ssid=\"%s\" broker=%s:%u\n", settings.device_id,
+           uses_saved_wifi ? "saved" : "UF2", settings.ssid, settings.broker_ipv4,
+           (unsigned)settings.mqtt_port);
     flash_safe_execute_core_init();
     mqtt_set_inpub_callback(client, incoming_topic, incoming_data, NULL);
     return true;
@@ -474,13 +511,15 @@ void pegatron_monitor_tick(const pegatron_snapshot *snapshot, bool changed) {
     const uint64_t now = to_ms_since_boot(get_absolute_time());
     now_ms = now;
     const int wifi = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    report_wifi_status(wifi);
     if (wifi != CYW43_LINK_UP) {
         if (online || announce || connecting) mqtt_disconnect(client);
         online = announce = connecting = false;
         if (wifi <= CYW43_LINK_DOWN && now >= wifi_retry) {
             wifi_retry = now + 3000;
-            cyw43_arch_wifi_connect_async(settings.ssid, settings.wifi_password,
-                                          settings.wifi_password[0] ? CYW43_AUTH_WPA2_MIXED_PSK : CYW43_AUTH_OPEN);
+            const uint32_t auth = settings.wifi_password[0] ? CYW43_AUTH_WPA2_MIXED_PSK : CYW43_AUTH_OPEN;
+            const int result = cyw43_arch_wifi_connect_async(settings.ssid, settings.wifi_password, auth);
+            if (result != 0) printf("[WIFI] join_error=%d\n", result);
         }
         return;
     }
@@ -495,8 +534,12 @@ void pegatron_monitor_tick(const pegatron_snapshot *snapshot, bool changed) {
             .keep_alive = 10, .will_topic = availability_topic, .will_msg = will, .will_qos = 1, .will_retain = 1
         };
         connecting = true;
-        if (mqtt_client_connect(client, &broker, settings.mqtt_port, connection_changed, NULL, &info) != ERR_OK)
+        const err_t result = mqtt_client_connect(client, &broker, settings.mqtt_port, connection_changed, NULL, &info);
+        if (result != ERR_OK) {
             connecting = false;
+            printf("[MQTT] broker=%s:%u connect_error=%d\n",
+                   settings.broker_ipv4, (unsigned)settings.mqtt_port, (int)result);
+        }
     }
 
     if (announce) {

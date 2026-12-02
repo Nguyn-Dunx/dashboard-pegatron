@@ -105,6 +105,7 @@ def scan_windows_networks():
 
 _SSID_RE = re.compile(r"^\s*SSID\s*:\s*(.+?)\s*$", re.MULTILINE)
 _KEY_RE = re.compile(r"^\s*Key Content\s*:\s*(.*?)\s*$", re.MULTILINE)
+_AUTH_RE = re.compile(r"^\s*Authentication\s*:\s*(.*?)\s*$", re.MULTILINE | re.IGNORECASE)
 
 
 def get_current_windows_ssid() -> str | None:
@@ -126,6 +127,28 @@ def get_current_windows_ssid() -> str | None:
     return ssid or None
 
 
+def get_current_windows_wifi_ipv4() -> str | None:
+    if os.name != "nt":
+        return None
+    script = (
+        "$wifi = Get-NetAdapter -Physical | Where-Object "
+        "{ $_.Status -eq 'Up' -and $_.NdisPhysicalMedium -in 1,9 }; "
+        "$ips = @($wifi | ForEach-Object { Get-NetIPAddress -AddressFamily IPv4 "
+        "-InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue } | Where-Object "
+        "{ $_.AddressState -eq 'Preferred' -and -not $_.SkipAsSource "
+        "-and $_.IPAddress -notlike '169.254.*' } | Select-Object -ExpandProperty IPAddress); "
+        "if ($ips.Count -eq 1) { $ips[0] }"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (proc.stdout.strip() or None) if proc.returncode == 0 else None
+
+
 def get_current_windows_wifi() -> tuple[str | None, str | None]:
     ssid = get_current_windows_ssid()
     if not ssid:
@@ -140,7 +163,11 @@ def get_current_windows_wifi() -> tuple[str | None, str | None]:
     except (OSError, subprocess.SubprocessError):
         return ssid, None
     if proc.returncode != 0:
-        return ssid, ""
-    m = _KEY_RE.search(proc.stdout or "")
-    return ssid, (m.group(1) if m else "")
+        return ssid, None
+    profile = proc.stdout or ""
+    key = _KEY_RE.search(profile)
+    if key and key.group(1):
+        return ssid, key.group(1)
+    auth = _AUTH_RE.search(profile)
+    return ssid, "" if auth and auth.group(1).casefold() == "open" else None
 

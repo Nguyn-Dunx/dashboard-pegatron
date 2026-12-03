@@ -141,6 +141,14 @@ button.icon-btn:hover { background: #2e4867; }
 .timing-footer { display: flex; justify-content: space-between; gap: .6rem; padding-top: .6rem; margin-top: .55rem; border-top: 1px solid #4e6783; color: #d2e2f8; font-size: .87rem; }
 .timing-footer strong { color: white; font-variant-numeric: tabular-nums; font-weight: 680; }
 
+.flow-heading { align-items: stretch; flex-wrap: wrap; }
+.belt-speed-box { display: grid; gap: .22rem; min-width: min(100%, 260px); padding: .55rem .8rem; border-radius: 11px; background: var(--soft); border: 1px solid var(--line); text-align: right; }
+.belt-speed-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.belt-speed-label { color: var(--muted); font-size: .79rem; font-weight: 660; }
+.belt-speed-readout { display: flex; align-items: baseline; justify-content: flex-end; gap: .45rem; font-variant-numeric: tabular-nums; }
+.belt-speed-readout strong { font-size: 1.48rem; line-height: 1.2; color: var(--ink); }
+.belt-speed-readout span { color: var(--muted); font-size: .86rem; font-weight: 620; }
+.belt-speed-box .helper { font-size: .76rem; line-height: 1.3; }
 .belt { list-style: none; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .78rem; padding: .65rem; background: #eaf0f7; border-radius: 11px; }
 .belt-node { position: relative; display: grid; align-content: center; min-height: 3.65rem; padding: .3rem .45rem; border-radius: 8px; color: var(--muted); background: var(--surface); text-align: center; font-size: .8rem; font-weight: 650; line-height: 1.3; }
 .belt-node strong { color: var(--ink); font-size: .91rem; }
@@ -180,16 +188,26 @@ button.icon-btn:hover { background: #2e4867; }
 
 label { display: block; color: var(--ink); font-size: .86rem; font-weight: 650; margin-bottom: .25rem; }
 input:not([type="checkbox"]), select { width: 100%; min-width: 0; min-height: 44px; color: var(--ink); background: var(--surface); border: 1px solid var(--input-line); border-radius: 8px; padding: .46rem .65rem; font-size: 1rem; caret-color: var(--blue); }
+input:not([type="checkbox"]):disabled, select:disabled { background: #edf1f6; color: var(--muted); border-color: var(--line); cursor: not-allowed; }
 input::placeholder { color: var(--muted); opacity: 1; }
 input[type="checkbox"] { accent-color: var(--blue); }
 .field-row, .config-actions { display: flex; align-items: center; gap: .65rem; }
 .field-row button { flex-shrink: 0; }
 .config-stations { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.config-box { min-width: 0; margin: 0; padding: .85rem; border: 1px solid var(--line); border-radius: 11px; }
+.config-box { min-width: 0; margin: 0; padding: .85rem; border: 1px solid var(--line); border-radius: 11px; transition: border-color .16s, background-color .16s; }
+.config-box.editing { border-color: var(--blue); background: #f8fbff; }
 .config-box legend { padding: 0 .35rem; font-weight: 700; }
+.config-box-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .75rem; }
+.cfg-edit-btn { min-height: 36px; padding: .3rem .8rem; font-size: .86rem; }
+.cfg-edit-btn[aria-pressed="true"] { background: var(--warn-bg); color: var(--warn); border-color: #dbb576; }
+.cfg-edit-btn[aria-pressed="true"]:hover { background: #fbdcaa; border-color: var(--warn); }
 .config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
-#cfg-preview { margin: 1rem 0 .72rem; max-width: none; background: var(--soft); color: var(--muted); }
+.cfg-note { margin-top: .7rem; font-size: .84rem; line-height: 1.45; }
+#cfg-preview { margin: 1rem 0 .65rem; max-width: none; background: var(--soft); color: var(--muted); }
 #cfg-preview.invalid { background: var(--warn-bg); color: var(--warn); }
+.cfg-sync { margin: 0 0 .85rem; max-width: none; background: var(--soft); color: var(--muted); }
+.cfg-sync.synced { background: var(--ok-bg); color: var(--ok); }
+.cfg-sync.invalid { background: var(--warn-bg); color: var(--warn); }
 .config-actions { flex-wrap: wrap; }
 .history-tools { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 1rem 2rem; }
 .history-tools > div { flex: 0 1 24rem; min-width: 0; }

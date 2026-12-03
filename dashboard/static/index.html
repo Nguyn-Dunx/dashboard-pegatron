@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PEGATRON · Băng tải phân loại</title>
-  <link rel="stylesheet" href="/static/style.css?v=8">
-  <script defer src="/static/dashboard.js?v=9"></script>
+  <link rel="stylesheet" href="/static/style.css?v=10">
+  <script defer src="/static/dashboard.js?v=11"></script>
   <script defer src="/static/firmware.js"></script>
   <script defer src="/static/wifi.js?v=3"></script>
 </head>
@@ -64,7 +64,23 @@
         <div class="timing-footer"><span>Thời lượng buổi chạy</span><strong id="run-time">—</strong></div>
       </section>
       <section class="panel flow" aria-labelledby="flow-title">
-        <div class="panel-heading"><h2 id="flow-title">Dây chuyền</h2></div>
+        <div class="panel-heading flow-heading">
+          <div>
+            <h2 id="flow-title">Dây chuyền</h2>
+            <p>Đo vận tốc kết hợp 2 ToF (29 cm) &amp; ToF 1 → LM393</p>
+          </div>
+          <div class="belt-speed-box" aria-live="polite">
+            <div class="belt-speed-head">
+              <span class="belt-speed-label">Vận tốc băng tải</span>
+              <span class="badge neutral" id="belt-speed-badge">Chờ dữ liệu</span>
+            </div>
+            <div class="belt-speed-readout">
+              <strong id="belt-speed-cm">—</strong>
+              <span id="belt-speed-mm"></span>
+            </div>
+            <small id="belt-speed-meta" class="helper"></small>
+          </div>
+        </div>
         <ol class="belt" aria-label="Tuyến phân loại trên băng tải">
           <li class="belt-node belt-end"><span>Đầu vào</span></li>
           <li class="belt-node station-l" id="belt-node-1"><span>Trạm 1</span><strong>Gạt L</strong></li>
@@ -126,27 +142,38 @@
     </section>
   </section>
   <section id="cau-hinh" class="view" aria-labelledby="config-title" hidden>
-    <div class="page-heading"><div><h1 id="config-title" tabindex="-1">Cấu hình hai trạm</h1><p>Ngưỡng chiều cao tính từ mặt băng. Thời gian đẩy tính bằng mili giây.</p></div></div>
+    <div class="page-heading"><div><h1 id="config-title" tabindex="-1">Cấu hình hai trạm</h1><p>Ngưỡng chiều cao tính từ mặt băng (tối thiểu 5 mm). Nhấn <strong>Sửa</strong> ở từng trạm khi cần điều chỉnh để tránh bấm nhầm.</p></div></div>
     <form id="config-form" class="panel">
       <div class="config-stations">
-        <fieldset class="config-box">
+        <fieldset id="cfg-box-1" class="config-box">
           <legend>Trạm 1 · <span class="l">Gạt L</span></legend>
-          <div class="config-grid">
-            <div><label for="cfg-l-min">Chiều cao L từ (mm)</label><input id="cfg-l-min" type="number" step="0.1" min="0" max="299" required></div>
-            <div><label for="cfg-l-max">Chiều cao L đến (mm)</label><input id="cfg-l-max" type="number" step="0.1" min="1" max="300" required></div>
-            <div><label for="cfg-s1-on">Thời gian đẩy (ms)</label><input id="cfg-s1-on" type="number" step="1" min="50" max="600" required></div>
+          <div class="config-box-bar">
+            <span id="cfg-s1-summary" class="badge neutral">L: 28 – 100 mm</span>
+            <button id="cfg-edit-1" type="button" class="secondary cfg-edit-btn" aria-pressed="false" disabled>Sửa</button>
           </div>
+          <div class="config-grid">
+            <div><label for="cfg-l-min">Chiều cao L từ (mm)</label><input id="cfg-l-min" type="number" step="0.1" min="0" max="299" required disabled></div>
+            <div><label for="cfg-l-max">Chiều cao L đến (mm)</label><input id="cfg-l-max" type="number" step="0.1" min="1" max="300" required disabled></div>
+            <div><label for="cfg-s1-on">Thời gian đẩy (ms)</label><input id="cfg-s1-on" type="number" step="1" min="50" max="600" required disabled></div>
+          </div>
+          <p class="helper cfg-note">Vật trong khoảng <strong>L từ – L đến</strong> được Trạm 1 gạt vào khay L.</p>
         </fieldset>
-        <fieldset class="config-box">
-          <legend>Trạm 2 · <span class="s">Gạt S</span></legend>
-          <div class="config-grid">
-            <div><label for="cfg-m-min">Chiều cao M từ (mm)</label><input id="cfg-m-min" type="number" step="0.1" min="0" max="299" required></div>
-            <div><label for="cfg-m-max">Chiều cao M đến (mm)</label><input id="cfg-m-max" type="number" step="0.1" min="1" max="300" required></div>
-            <div><label for="cfg-s2-on">Thời gian đẩy (ms)</label><input id="cfg-s2-on" type="number" step="1" min="50" max="600" required></div>
+        <fieldset id="cfg-box-2" class="config-box">
+          <legend>Trạm 2 · <span class="s">Gạt S</span> · <span class="m">M đi thẳng</span></legend>
+          <div class="config-box-bar">
+            <span id="cfg-s2-summary" class="badge neutral">S: 5 – &lt;18 mm · M: 18 – 28 mm</span>
+            <button id="cfg-edit-2" type="button" class="secondary cfg-edit-btn" aria-pressed="false" disabled>Sửa</button>
           </div>
+          <div class="config-grid">
+            <div><label for="cfg-m-min">Ngưỡng M từ (mm)</label><input id="cfg-m-min" type="number" step="0.1" min="0" max="299" required disabled></div>
+            <div><label for="cfg-m-max">Ngưỡng M đến (mm)</label><input id="cfg-m-max" type="number" step="0.1" min="1" max="300" required disabled></div>
+            <div><label for="cfg-s2-on">Thời gian đẩy S (ms)</label><input id="cfg-s2-on" type="number" step="1" min="50" max="600" required disabled></div>
+          </div>
+          <p class="helper cfg-note">Vật từ <strong>5 mm</strong> đến dưới <strong>M từ</strong> → Trạm 2 gạt sang S. Vật trong khoảng <strong>M từ – M đến</strong> → đi thẳng vào M.</p>
         </fieldset>
       </div>
       <p id="cfg-preview" class="notice">Đang tải cấu hình từ laptop.</p>
+      <p id="cfg-sync" class="notice cfg-sync">Đang kiểm tra trạng thái đồng bộ với Pico.</p>
       <div class="config-actions"><button id="cfg-save" type="submit" disabled>Lưu cấu hình</button><span id="cfg-feedback" class="helper" role="status"></span></div>
     </form>
   </section>

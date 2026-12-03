@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "lwip/apps/mqtt.h"
@@ -16,17 +17,19 @@
 static pegatron_settings settings;
 static mqtt_client_t *client;
 static ip_addr_t broker;
-static char availability_topic[80], telemetry_topic[80], event_topic[80], ack_topic[80], command_topic[80], wifi_topic[80], wifi_result_topic[80];
+static char availability_topic[80], telemetry_topic[80], event_topic[80], ack_topic[80], command_topic[80], wifi_topic[80], wifi_result_topic[80], config_topic[80], config_ack_topic[80];
 static char boot_id[17], link_id[17], will[100];
 static uint64_t seq, event_seq, wifi_retry, mqtt_retry, next_publish;
 static bool connecting, announce, online, dirty, reported_faults[4];
 static const char *const modes[] = {"idle", "sorting", "maintenance", "fault"};
+static const char *const speed_sources[] = {"stopped", "waiting", "tof_lm393", "tof_pair"};
 static const char *const fault_codes[] = {"HOME_TIMEOUT_1", "HOME_TIMEOUT_2",
                                           "TOF_UNAVAILABLE_1", "TOF_UNAVAILABLE_2"};
 #define COMMAND_MAX_AGE_MS 5000
 static char command_buffer[512], recent_ids[4][65];
 static size_t command_size;
-static bool command_topic_ok, command_overflow, incoming_wifi;
+static uint8_t incoming_kind;
+static bool command_topic_ok, command_overflow;
 static unsigned sub_stage;
 static unsigned recent_next;
 static uint64_t now_ms;
@@ -40,6 +43,47 @@ static const char *number(char text[24], bool known, int64_t value) {
     if (!known) return "null";
     snprintf(text, 24, "%" PRId64, value);
     return text;
+}
+
+static const char *tenths(char text[24], bool known, int32_t x10) {
+    if (!known) return "null";
+    const int32_t whole = x10 / 10;
+    const int32_t frac = x10 >= 0 ? (x10 % 10) : ((-x10) % 10);
+    if (x10 < 0 && whole == 0) snprintf(text, 24, "-0.%" PRId32, frac);
+    else snprintf(text, 24, "%" PRId32 ".%" PRId32, whole, frac);
+    return text;
+}
+
+static void speed_json(char text[220], const pegatron_belt_speed *belt) {
+    char speed[24], last[24], eff[24];
+    const unsigned src = (unsigned)belt->source;
+    const char *src_name = src < sizeof speed_sources / sizeof speed_sources[0] ? speed_sources[src] : "waiting";
+    snprintf(text, 220,
+             "{\"speed_mm_s\":%s,\"last_mm_s\":%s,\"calibrated\":%s,"
+             "\"source\":\"%s\",\"distance_mm\":%u,\"effective_lm_mm\":%s,\"sample_count\":%" PRIu32 "}",
+             tenths(speed, belt->speed_known, belt->speed_mm_s_x10),
+             tenths(last, belt->last_known, belt->last_mm_s_x10),
+             belt->calibrated ? "true" : "false", src_name,
+             (unsigned)(belt->distance_mm ? belt->distance_mm : 290),
+             tenths(eff, belt->effective_lm_mm_x10 > 0, (int32_t)belt->effective_lm_mm_x10),
+             belt->sample_count);
+}
+
+static void config_json(char text[240], const pegatron_station_config *cfg) {
+    char lmin[24], lmax[24], mmin[24], mmax[24];
+    if (!cfg || !cfg->known) {
+        snprintf(text, 240, "null");
+        return;
+    }
+    snprintf(text, 240,
+             "{\"l_min_mm\":%s,\"l_max_mm\":%s,\"m_min_mm\":%s,\"m_max_mm\":%s,"
+             "\"station_1_on_ms\":%u,\"station_1_delay_ms\":0,"
+             "\"station_2_on_ms\":%u,\"station_2_delay_ms\":0,\"min_off_ms\":%u}",
+             tenths(lmin, true, (int32_t)cfg->l_min_mm_x10),
+             tenths(lmax, true, (int32_t)cfg->l_max_mm_x10),
+             tenths(mmin, true, (int32_t)cfg->m_min_mm_x10),
+             tenths(mmax, true, (int32_t)cfg->m_max_mm_x10),
+             (unsigned)cfg->s1_on_ms, (unsigned)cfg->s2_on_ms, (unsigned)cfg->min_off_ms);
 }
 
 static void station_json(char text[180], const pegatron_station *station) {
@@ -76,7 +120,9 @@ static bool publish_snapshot(const pegatron_snapshot *snapshot, uint64_t uptime_
     const unsigned mode = (unsigned)snapshot->mode;
     if (mode >= sizeof modes / sizeof modes[0]) return false;
 
-    char payload[1400], permissions[520], first[180], second[180], s[24], m[24], l[24], faults[128] = "";
+    static char payload[1850], permissions[520], first[180], second[180], belt[220], cfg[240], faults[128];
+    char s[24], m[24], l[24];
+    faults[0] = '\0';
     size_t used = 0;
     for (unsigned i = 0; i < sizeof fault_codes / sizeof fault_codes[0]; ++i) {
         if (!fault_active(snapshot, i)) continue;
@@ -85,16 +131,18 @@ static bool publish_snapshot(const pegatron_snapshot *snapshot, uint64_t uptime_
     permissions_json(permissions, snapshot);
     station_json(first, &snapshot->station[0]);
     station_json(second, &snapshot->station[1]);
+    speed_json(belt, &snapshot->belt);
+    config_json(cfg, &snapshot->config);
     const int length = snprintf(payload, sizeof payload,
         "{\"schema_version\":1,\"boot_id\":\"%s\",\"link_id\":\"%s\",\"seq\":%" PRIu64
         ",\"uptime_ms\":%" PRIu64 ",\"control_epoch\":0,\"mode\":\"%s\",\"estop\":%s,"
         "\"faults\":[%s],\"station_1\":%s,\"station_2\":%s,"
-        "\"trays\":{\"S\":%s,\"M\":%s,\"L\":%s},\"permissions\":%s}",
+        "\"trays\":{\"S\":%s,\"M\":%s,\"L\":%s},\"belt\":%s,\"config\":%s,\"permissions\":%s}",
         boot_id, link_id, seq, uptime_ms, modes[mode], flag(snapshot->estop),
         faults, first, second,
         number(s, snapshot->tray_confirmed[0], snapshot->tray_count[0]),
         number(m, snapshot->tray_confirmed[1], snapshot->tray_count[1]),
-        number(l, snapshot->tray_confirmed[2], snapshot->tray_count[2]), permissions);
+        number(l, snapshot->tray_confirmed[2], snapshot->tray_count[2]), belt, cfg, permissions);
 
     if (length < 0 || (size_t)length >= sizeof payload) return false;
     const err_t result = mqtt_publish(client, telemetry_topic, payload, (u16_t)length, 0, 0, NULL, NULL);
@@ -325,6 +373,58 @@ static bool json_text(const char *json, const char *key, char *out, size_t size,
     return *at == '"' && (n || allow_empty);
 }
 
+static void json_escape(char *out, size_t size, const char *text);
+
+static bool json_field(const char *json, const char *key, char *out, size_t size);
+
+static void send_config_ack(bool ok, const char *reason, const pegatron_station_config *cfg) {
+    char payload[320], cfg_text[240];
+    config_json(cfg_text, cfg);
+    const int length = snprintf(payload, sizeof payload,
+        "{\"schema_version\":1,\"ok\":%s,\"reason\":\"%s\",\"config\":%s}",
+        ok ? "true" : "false", reason ? reason : "OK", cfg_text);
+    if (length > 0 && (size_t)length < sizeof payload)
+        mqtt_publish(client, config_ack_topic, payload, (u16_t)length, 1, 0, NULL, NULL);
+}
+
+static bool parse_tenths_u16(const char *text, uint16_t *out) {
+    char *end = NULL;
+    const double v = strtod(text, &end);
+    if (end == text || *end != '\0' || v < 0.0 || v > 3000.0) return false;
+    *out = (uint16_t)(v * 10.0 + 0.5);
+    return true;
+}
+
+static bool parse_u16(const char *text, uint16_t *out) {
+    char *end = NULL;
+    const unsigned long v = strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || v > 65535ul) return false;
+    *out = (uint16_t)v;
+    return true;
+}
+
+static void handle_config(const char *json) {
+    if (!settings.configs) return;
+    char buf[24];
+    pegatron_station_config cfg = {.known = true};
+    uint16_t td1 = 0, td2 = 0;
+    if (!json_field(json, "l_min_mm", buf, sizeof buf) || !parse_tenths_u16(buf, &cfg.l_min_mm_x10) ||
+        !json_field(json, "l_max_mm", buf, sizeof buf) || !parse_tenths_u16(buf, &cfg.l_max_mm_x10) ||
+        !json_field(json, "m_min_mm", buf, sizeof buf) || !parse_tenths_u16(buf, &cfg.m_min_mm_x10) ||
+        !json_field(json, "m_max_mm", buf, sizeof buf) || !parse_tenths_u16(buf, &cfg.m_max_mm_x10) ||
+        !json_field(json, "station_1_on_ms", buf, sizeof buf) || !parse_u16(buf, &cfg.s1_on_ms) ||
+        !json_field(json, "station_2_on_ms", buf, sizeof buf) || !parse_u16(buf, &cfg.s2_on_ms) ||
+        !json_field(json, "min_off_ms", buf, sizeof buf) || !parse_u16(buf, &cfg.min_off_ms)) {
+        return send_config_ack(false, "BAD_CONFIG", NULL);
+    }
+    if ((json_field(json, "station_1_delay_ms", buf, sizeof buf) && (!parse_u16(buf, &td1) || td1 != 0)) ||
+        (json_field(json, "station_2_delay_ms", buf, sizeof buf) && (!parse_u16(buf, &td2) || td2 != 0))) {
+        return send_config_ack(false, "BAD_CONFIG", NULL);
+    }
+    if (!queue_try_add(settings.configs, &cfg))
+        send_config_ack(false, "BUSY", NULL);
+}
+
 static void handle_wifi(const char *json) {
     char id[65], action[12], ssid[33], pass[65];
     if (strstr(json, "\"schema_version\":1") == NULL || !json_text(json, "request_id", id, sizeof id, false) ||
@@ -346,10 +446,14 @@ static bool json_field(const char *json, const char *key, char *out, size_t size
     const char *at = strstr(json, needle);
     if (!at) return false;
     at += strlen(needle);
+    while (*at == ' ' || *at == '\t' || *at == '\r' || *at == '\n') ++at;
     const bool quoted = *at == '"';
     if (quoted) ++at;
     size_t n = 0;
     while (at[n] && at[n] != (quoted ? '"' : ',') && at[n] != '}') ++n;
+    if (!quoted) {
+        while (n > 0 && (at[n - 1] == ' ' || at[n - 1] == '\t' || at[n - 1] == '\r' || at[n - 1] == '\n')) --n;
+    }
     if (!n || n >= size) return false;
     memcpy(out, at, n);
     out[n] = '\0';
@@ -405,10 +509,14 @@ static void handle_command(const char *json) {
     if (!queue_try_add(settings.commands, &command)) send_ack(id, false, "BUSY", mode_name);
 }
 
+enum { IN_NONE = 0, IN_CMD = 1, IN_WIFI = 2, IN_CFG = 3 };
+
 static void incoming_topic(void *arg, const char *topic, u32_t total) {
     (void)arg;
-    incoming_wifi = !strcmp(topic, wifi_topic);
-    command_topic_ok = incoming_wifi || !strcmp(topic, command_topic);
+    incoming_kind = !strcmp(topic, command_topic) ? IN_CMD
+                  : !strcmp(topic, wifi_topic) ? IN_WIFI
+                  : !strcmp(topic, config_topic) ? IN_CFG : IN_NONE;
+    command_topic_ok = incoming_kind != IN_NONE;
     command_overflow = total >= sizeof command_buffer;
     command_size = 0;
 }
@@ -422,14 +530,23 @@ static void incoming_data(void *arg, const u8_t *data, u16_t length, u8_t flags)
     } else command_overflow = true;
     if (flags & MQTT_DATA_FLAG_LAST) {
         command_buffer[command_size] = '\0';
-        if (!command_overflow) (incoming_wifi ? handle_wifi : handle_command)(command_buffer);
+        if (!command_overflow) {
+            if (incoming_kind == IN_WIFI) handle_wifi(command_buffer);
+            else if (incoming_kind == IN_CFG) handle_config(command_buffer);
+            else if (incoming_kind == IN_CMD) handle_command(command_buffer);
+        }
         command_topic_ok = false;
     }
 }
 
+static uint64_t next_subscribe;
+
 static void subscribe_done(void *arg, err_t result) {
     (void)arg;
-    if (result == ERR_OK) ++sub_stage;
+    if (result == ERR_OK) {
+        ++sub_stage;
+        next_subscribe = 0;
+    }
 }
 
 static void connection_changed(mqtt_client_t *connection, void *arg, mqtt_connection_status_t status) {
@@ -489,6 +606,8 @@ bool pegatron_monitor_init(const pegatron_settings *config) {
     snprintf(command_topic, sizeof command_topic, "pegatron/v1/%s/command", settings.device_id);
     snprintf(wifi_topic, sizeof wifi_topic, "pegatron/v1/%s/wifi/request", settings.device_id);
     snprintf(wifi_result_topic, sizeof wifi_result_topic, "pegatron/v1/%s/wifi/result", settings.device_id);
+    snprintf(config_topic, sizeof config_topic, "pegatron/v1/%s/config/set", settings.device_id);
+    snprintf(config_ack_topic, sizeof config_ack_topic, "pegatron/v1/%s/config/ack", settings.device_id);
     snprintf(cur_ssid, sizeof cur_ssid, "%s", config->ssid);
     snprintf(cur_pass, sizeof cur_pass, "%s", config->wifi_password);
     const bool uses_saved_wifi = load_credentials();
@@ -553,18 +672,23 @@ void pegatron_monitor_tick(const pegatron_snapshot *snapshot, bool changed) {
             online = dirty = true;
         }
     }
-    if (online && sub_stage < 2) {
+    if (online && sub_stage < 3) {
         // QoS 1 subscriptions, retried until the broker accepts them (the ACL may refuse).
-        static uint64_t next_subscribe;
         if (now >= next_subscribe) {
             next_subscribe = now + 2000;
-            mqtt_subscribe(client, sub_stage ? wifi_topic : command_topic, 1, subscribe_done, NULL);
+            const char *const topic = sub_stage == 0 ? command_topic : sub_stage == 1 ? wifi_topic : config_topic;
+            mqtt_subscribe(client, topic, 1, subscribe_done, NULL);
         }
     }
     pegatron_ack ack;
     while (online && queue_try_peek(settings.acks, &ack)) {
         send_ack(ack.request_id, ack.executed, ack.reason, modes[(unsigned)ack.mode < 4 ? (unsigned)ack.mode : 0]);
         queue_try_remove(settings.acks, &ack);
+    }
+    pegatron_config_ack cack;
+    while (online && settings.config_acks && queue_try_peek(settings.config_acks, &cack)) {
+        send_config_ack(cack.ok, cack.reason, &cack.config);
+        queue_try_remove(settings.config_acks, &cack);
     }
     if (online && (dirty || now >= next_publish) && publish_snapshot(snapshot, now)) {
         dirty = false;

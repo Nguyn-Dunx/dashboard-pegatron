@@ -19,10 +19,13 @@
  * =====================================================================
  */
 #include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/i2c.h"
 #include "hardware/pwm.h"
 #include "hardware/clocks.h"
+#include "hardware/flash.h"
+#include "hardware/sync.h"
 #include "pico/cyw43_arch.h"
 #include "pico/flash.h"
 #include "pico/multicore.h"
@@ -39,6 +42,7 @@
 #if USE_SORTER_ENGINE
 #include "sorter_fsm.h"
 #include "calib_math.h"
+#include "belt_speed.h"
 #include "control_panel.h"
 #endif
 
@@ -92,6 +96,7 @@ static_assert(SERVO2_PUSH_US >= SERVO_MIN_US && SERVO2_PUSH_US <= SERVO_MAX_US, 
 #define DEBOUNCE_COUNT 2        // So mau lien tiep trong khoang size de xac nhan phoi
 #define CLEAR_COUNT 1           // So mau lien tiep thay mat bang tai de chong kich lap
 #define SENSOR_RETRY_MS 300     // Thu khoi tao lai cam bien nhanh neu nhieu I2C khi dong co chay
+#define SENSOR_RECOVER_MS 220   // Phuc hoi nhe I2C + clearInterrupt truoc khi reset cung ToF
 #define SENSOR_TIMEOUT_MS 800   // Timeout tin hieu cam bien
 #define PRINT_PERIOD_MS 500     // Chu ky in trang thai (500ms de khong troi log su kien)
 #define QUEUE_SIZE 8            // So luong vat toi da trong hang doi tre di chuyen
@@ -103,18 +108,19 @@ static_assert(SERVO2_PUSH_US >= SERVO_MIN_US && SERVO2_PUSH_US <= SERVO_MAX_US, 
 #if USE_SORTER_ENGINE
 #define DEFAULT_H0_MM 89.0       // Mat bang tai thuc te ~88-92mm (dung neu luc boot bi vat che ToF)
 #define DETECT_DELTA_MM 8.0      // Nguong phat hien vat thap hon mat bang (mm), cao hon nhieu bang trong
-#define CLEAR_DELTA_MM 5.0       // Tre hysteresis mo khoa WaitClear (mm)
+#define CLEAR_DELTA_MM 4.0       // Tre hysteresis mo khoa WaitClear (mm), tach biet S voi bang trong
 #define THRESHOLD_SM_MM 7.0      // Nguong T_SM (<=7mm: S, >7mm: M)
 #define THRESHOLD_ML_MM 20.0     // Nguong T_ML (>20mm: L)
 #define L_HEIGHT_MIN_MM 28.0     // L that 40mm, ToF do ~33 (thap ~7mm). h>=28 la L (Tram 1)
 #define L_HEIGHT_MAX_MM 100.0    // Chieu cao toi da size L (Tram 1)
 #define M_HEIGHT_MIN_MM 18.0     // M that 30mm, ToF do ~22. 18<=h<28 la M di thang; S do ~13-17 (Tram 2 day S)
 #define M_HEIGHT_MAX_MM 28.0     // L duoc xet truoc nen h>=28 la L
-#define MIN_VALID_SAMPLES 5      // Toi thieu 5 mau hop le (~75ms @ 68Hz, dung yeu cau config_valid)
+#define MIN_VALID_SAMPLES 6      // Toi thieu 6 mau hop le (~90ms @ 66Hz, loc nhieu bang trong)
 #define S_HEIGHT_MIN_MM 5.0      // S: [5, M_HEIGHT_MIN_MM), can hieu chuan tren may
 #define SOLENOID_MAX_ON_MS 600   // Chan tren thoi gian hut solenoid (ms)
 #define SOLENOID_MIN_OFF_MS 120  // Thoi gian hoi toi thieu giua hai nhip gat (ms)
 #define SOLENOID_RATED_DUTY 0.25 // Gioi han nhiet trong cua so 60s
+#define BELT_TOF_DISTANCE_MM 290.0 // Khoang cach giua hai tam cam bien ToF 1 va ToF 2 (29 cm)
 #endif
 
 // ======================= KIEU DU LIEU =======================
@@ -150,6 +156,9 @@ struct Station
     uint16_t distance_mm;
     uint32_t last_data_ms;
     uint32_t last_retry_ms;
+    uint32_t last_poll_ms;
+    uint32_t last_recover_ms;
+    uint8_t init_fail_count;
     uint8_t hit_count;
     uint8_t clear_count;
     StationState state;
@@ -190,6 +199,9 @@ static bool sorting_enabled = false;
 #if USE_SORTER_ENGINE
 static sorter_core::SystemFsm system_fsm;
 static uint32_t tray_m_count = 0;
+static uint32_t station_min_off_ms = SOLENOID_MIN_OFF_MS;
+static bool core1_network_started = false;
+static sorter_core::BeltSpeedEstimator belt_speed(sorter_core::BeltSpeedConfig{BELT_TOF_DISTANCE_MM});
 #endif
 
 static VL53L1X tof1(TOF1_I2C);
@@ -350,9 +362,17 @@ static void servoAbort(Station &s)
     {
         if (was_active)
         {
-            servoWrite(s, s.servo_home_us);
-            sleep_ms(SERVO_RECOVER_MS);
-            servoDetach(s);
+            if (RELAY_ACTIVE_LEVEL >= 0 && gpio_get_out_level(RELAY_PIN) != RELAY_ACTIVE_LEVEL)
+            {
+                // Nguon servo da bi cat boi STOP/E-STOP: ngat xung ngay khong can cho 300ms
+                servoDetach(s);
+            }
+            else
+            {
+                servoWrite(s, s.servo_home_us);
+                sleep_ms(SERVO_RECOVER_MS);
+                servoDetach(s);
+            }
         }
     }
     else
@@ -377,6 +397,34 @@ static void servoQueuePush(Station &s, bool push, uint32_t now)
     g.q_ready[idx] = true;
     g.q_time[idx] = now;
     ++g.q_count;
+}
+
+static inline bool beltSpeedRunning()
+{
+    return system_fsm.state() == sorter_core::SystemState::Running &&
+           stations[0].sensor_ok && stations[1].sensor_ok;
+}
+
+static inline int32_t toTenths(double value)
+{
+    return static_cast<int32_t>(value >= 0.0 ? (value * 10.0 + 0.5) : (value * 10.0 - 0.5));
+}
+
+static void recordBeltSpeedMeasurement(const Station &s, const sorter_core::DetectionResult &r, uint32_t now)
+{
+    if (system_fsm.state() != sorter_core::SystemState::Running)
+        return;
+    const bool valid = (r.status == sorter_core::MeasurementStatus::Valid);
+    if (s.detector_cfg.station == 1)
+    {
+        belt_speed.on_tof1_ready(r.t0_ms, now, valid, r.action == sorter_core::Action::Pass, r.height_mm);
+    }
+    else if (s.detector_cfg.station == 2 && belt_speed.on_tof2_ready(r.t0_ms, now, valid, r.height_mm))
+    {
+        const auto bs = belt_speed.snapshot(true);
+        printf("[SPEED] Chuan 2 ToF (290mm): %.1f mm/s (%.2f cm/s) | d_eff LM393=%.1f mm\n",
+               bs.speed_mm_s, bs.speed_mm_s / 10.0, bs.effective_lm_mm);
+    }
 }
 
 static void servoStep(Station &s, uint32_t now, bool enabled)
@@ -424,10 +472,11 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
                s.name, (unsigned long)g.wait_limit_ms, (unsigned)g.q_count);
     }
 
-    // 3. Cho LM393 nha ve trong truoc khi nhan phoi tiep theo
+    // 3. Cho LM393 nha ve trong VA servo da thu xong ve IDLE truoc khi nhan phoi tiep theo
+    // (tranh canh servo thu ve luot qua LM393 cuop mat ve cua hop ke tiep)
     if (g.need_release)
     {
-        if (active)
+        if (active || g.stage != TrialStage::Idle)
         {
             g.release_timing = false;
         }
@@ -465,6 +514,8 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
             if (g.q_count == 0)
             {
                 const auto early = s.detector.finish_early();
+                if (early.ready)
+                    recordBeltSpeedMeasurement(s, early, now);
                 if (early.ready &&
                     (early.action == sorter_core::Action::Push || early.action == sorter_core::Action::Pass))
                 {
@@ -480,8 +531,18 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
                     servoQueuePush(s, push, now);
                 }
             }
+            if (s.detector_cfg.station == 1 && system_fsm.state() == sorter_core::SystemState::Running &&
+                belt_speed.on_lm393_1_trigger(g.position_since))
+            {
+                const auto bs = belt_speed.snapshot(true);
+                printf("[SPEED] ToF1->LM393: %.1f mm/s (%.2f cm/s) | d_eff=%.1f mm%s\n",
+                       bs.speed_mm_s, bs.speed_mm_s / 10.0, bs.effective_lm_mm,
+                       bs.calibrated ? "" : " [tam tinh]");
+            }
             if (g.q_count == 0)
             {
+                if (s.detector.state() == sorter_core::ItemDetector::State::Collecting)
+                    s.detector.reset(); // Huy phep do do dang de khong chot muon tao ve ma cho hop sau
                 printf(">>> [%s] LM393 THAY VAT -> KHONG DAY (hang doi rong, ToF chua chot kip)\n", s.name);
             }
             else
@@ -686,17 +747,29 @@ static bool tofInit(Station &s)
                    reason, diag.i2c_operation, (unsigned)diag.i2c_register, diag.i2c_result);
         }
         printf("\n");
+        if (s.init_fail_count < 255)
+            ++s.init_fail_count;
         s.sensor_ok = false;
         return false;
     }
     s.tof->setDistanceMode(VL53L1X::Medium);  // Che do tam trung (chinh xac cho bang tai)
     s.tof->setMeasurementTimingBudget(15000); // Requested budget; verify actual dataReady cadence.
     s.tof->startContinuous(15);               // Current driver ignores period_ms: back-to-back mode.
+    if (s.tof->lastI2cError())
+    {
+        if (s.init_fail_count < 255)
+            ++s.init_fail_count;
+        s.sensor_ok = false;
+        return false;
+    }
+    s.init_fail_count = 0;
     s.sensor_ok = true;
     s.has_valid_target = false;
     s.hit_count = 0;
     s.clear_count = 0;
     s.last_data_ms = millis();
+    s.last_poll_ms = s.last_data_ms;
+    s.last_recover_ms = s.last_data_ms;
     printf("[%s] VL53L1X khoi tao THANH CONG!\n", s.name);
     return true;
 }
@@ -706,9 +779,19 @@ static bool tofRead(Station &s)
     if (!s.sensor_ok)
         return false;
 
+    const uint32_t now = millis();
+    if (now - s.last_poll_ms < 3)
+        return false; // Nhip doc 3ms (>300 Hz cho timing budget 15ms) giam tai I2C va EMI
+    s.last_poll_ms = now;
+
     if (s.tof->dataReady())
     {
         uint16_t d = s.tof->read(false);
+        if (s.tof->lastI2cError())
+        {
+            ++s.bad_samples;
+            return false;
+        }
         uint8_t status = s.tof->ranging_data.range_status;
         s.raw_mm = d;
         s.raw_status = status;
@@ -728,11 +811,18 @@ static bool tofRead(Station &s)
             s.has_valid_target = false;
         }
 
-        s.last_data_ms = millis();
+        s.last_data_ms = now;
         return true;
     }
 
-    if (millis() - s.last_data_ms > SENSOR_TIMEOUT_MS)
+    if (now - s.last_data_ms >= SENSOR_RECOVER_MS && now - s.last_recover_ms >= SENSOR_RECOVER_MS)
+    {
+        s.last_recover_ms = now;
+        i2cBusInit(s);
+        s.tof->recoverInterrupt();
+    }
+
+    if (now - s.last_data_ms > SENSOR_TIMEOUT_MS)
     {
         printf("[%s] LOI: Mat tin hieu cam bien!\n", s.name);
         s.sensor_ok = false;
@@ -766,6 +856,25 @@ static void stationUpdate(Station &s)
     // 1. Kiem tra ket noi cam bien
     if (!s.sensor_ok)
     {
+        if (s.detector.state() == sorter_core::ItemDetector::State::Collecting)
+        {
+            const auto rescued = s.detector.finish_early();
+            if (rescued.ready && system_fsm.state() == sorter_core::SystemState::Running &&
+                (rescued.action == sorter_core::Action::Push || rescued.action == sorter_core::Action::Pass))
+            {
+                const bool push = rescued.action == sorter_core::Action::Push;
+                recordBeltSpeedMeasurement(s, rescued, now);
+                printf(">>> [%s] CUU VE TRUOC MAT TOF: mau=%u | h=%.1f mm => SIZE %s -> %s\n",
+                       s.name, (unsigned)rescued.total_samples, rescued.height_mm, sizeName(rescued.size),
+                       push ? "DAY (PUSH)" : "CHO QUA (PASS)");
+                if (s.servo)
+                    servoQueuePush(s, push, now);
+                if (push)
+                    ++s.total_count;
+                if (s.detector_cfg.station == 2 && rescued.size == sorter_core::Size::M)
+                    ++tray_m_count;
+            }
+        }
         s.manual_test_pending = false;
         s.manual_test_active = false;
         if (s.servo)
@@ -776,7 +885,8 @@ static void stationUpdate(Station &s)
         s.measurement_ticket = 0;
         s.detector.reset();
         s.state = ST_IDLE;
-        if (now - s.last_retry_ms > SENSOR_RETRY_MS)
+        const uint32_t retry_ms = (s.init_fail_count >= 3) ? 1000u : SENSOR_RETRY_MS;
+        if (now - s.last_retry_ms > retry_ms)
             tofInit(s);
         return;
     }
@@ -789,11 +899,14 @@ static void stationUpdate(Station &s)
         const bool running = system_fsm.state() == sorter_core::SystemState::Running;
         if (res.started)
         {
+            if (running && s.detector_cfg.station == 1)
+                belt_speed.on_tof1_start(res.t0_ms);
             printf(">>> [%s] PHAT HIEN VAT qua ToF (d=%u mm, H0=%.1f mm)\n",
                    s.name, (unsigned)s.distance_mm, s.detector_cfg.h0_mm);
         }
         if (res.ready)
         {
+            recordBeltSpeedMeasurement(s, res, now);
             const char *act_str =
                 res.action == sorter_core::Action::Push ? "DAY (PUSH)" : res.action == sorter_core::Action::Missed ? "BO LO (MISSED)"
                                                                      : res.action == sorter_core::Action::Invalid  ? "LOI DO (INVALID)"
@@ -908,7 +1021,8 @@ static void stationUpdate(Station &s)
             solenoidSet(s, false);
             s.state = ST_IDLE;
         }
-        if (now - s.last_retry_ms > SENSOR_RETRY_MS)
+        const uint32_t retry_ms = (s.init_fail_count >= 3) ? 1000u : SENSOR_RETRY_MS;
+        if (now - s.last_retry_ms > retry_ms)
             tofInit(s);
         return;
     }
@@ -1093,8 +1207,8 @@ static void printStatus()
 //                       MAIN
 // =====================================================================
 // Only core 0 reads the stations or changes an output. Core 1 owns CYW43/lwIP.
-static queue_t snapshot_queue, command_queue, ack_queue;
-alignas(32) static uint32_t network_stack[2048];
+static queue_t snapshot_queue, command_queue, ack_queue, config_queue, config_ack_queue;
+alignas(32) static uint32_t network_stack[2560];
 
 // One rule set for both the permissions shown on the web and the checks before acting.
 static const char *denyReason(pegatron_action action, unsigned station)
@@ -1282,6 +1396,24 @@ static pegatron_snapshot makeSnapshot()
     snapshot.tray_count[0] = stations[1].total_count;
     snapshot.tray_count[1] = tray_m_count;
     snapshot.tray_count[2] = stations[0].total_count;
+    const auto bs = belt_speed.snapshot(beltSpeedRunning());
+    snapshot.belt.speed_known = bs.speed_known;
+    snapshot.belt.speed_mm_s_x10 = toTenths(bs.speed_mm_s);
+    snapshot.belt.last_known = bs.last_known;
+    snapshot.belt.last_mm_s_x10 = toTenths(bs.last_mm_s);
+    snapshot.belt.calibrated = bs.calibrated;
+    snapshot.belt.source = static_cast<pegatron_speed_source>(bs.source);
+    snapshot.belt.distance_mm = static_cast<uint16_t>(bs.distance_mm + 0.5);
+    snapshot.belt.effective_lm_mm_x10 = static_cast<uint16_t>(toTenths(bs.effective_lm_mm));
+    snapshot.belt.sample_count = bs.sample_count;
+    snapshot.config.l_min_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.l_min_mm));
+    snapshot.config.l_max_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.l_max_mm));
+    snapshot.config.m_min_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.m_min_mm));
+    snapshot.config.m_max_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.m_max_mm));
+    snapshot.config.s1_on_ms = static_cast<uint16_t>(stations[0].on_time_ms);
+    snapshot.config.s2_on_ms = static_cast<uint16_t>(stations[1].on_time_ms);
+    snapshot.config.min_off_ms = static_cast<uint16_t>(station_min_off_ms);
+    snapshot.config.known = true;
 #endif
     return snapshot;
 }
@@ -1291,7 +1423,7 @@ static void networkWorker()
     const pegatron_settings settings = {
         "pico-01", PEGATRON_WIFI_SSID, PEGATRON_WIFI_PASSWORD, PEGATRON_BROKER_IPV4,
         "pico-01", PEGATRON_MQTT_PASSWORD, PEGATRON_BROKER_PORT, PEGATRON_WIFI_PROFILE_ID,
-        &command_queue, &ack_queue};
+        &command_queue, &ack_queue, &config_queue, &config_ack_queue};
     if (!pegatron_monitor_init(&settings))
     {
         printf("[NET] Khoi tao Wi-Fi/MQTT that bai. Broker=%s:%u\n",
@@ -1311,7 +1443,10 @@ static void networkWorker()
         {
             changed |= !have_snapshot || next.mode != snapshot.mode || next.estop != snapshot.estop ||
                        next.tof_unavailable[0] != snapshot.tof_unavailable[0] ||
-                       next.tof_unavailable[1] != snapshot.tof_unavailable[1];
+                       next.tof_unavailable[1] != snapshot.tof_unavailable[1] ||
+                       next.belt.sample_count != snapshot.belt.sample_count ||
+                       next.belt.source != snapshot.belt.source ||
+                       memcmp(&next.config, &snapshot.config, sizeof next.config) != 0;
             snapshot = next;
             have_snapshot = true;
         }
@@ -1358,6 +1493,7 @@ static void runCalibC1()
     {
         system_fsm.request_stop();
         sorting_enabled = false;
+        belt_speed.on_belt_stopped();
     }
     const uint32_t t_now = millis();
     for (Station &s : stations)
@@ -1415,9 +1551,110 @@ static void runCalibC1()
     }
 }
 
+#define CFG_FLASH_MAGIC 0x50474331u
+#define CFG_FLASH_VERSION 1u
+#define CFG_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 2u * FLASH_SECTOR_SIZE)
+
+struct StationConfigBlob
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t l_min_x10;
+    uint16_t l_max_x10;
+    uint16_t m_min_x10;
+    uint16_t m_max_x10;
+    uint16_t s1_on_ms;
+    uint16_t s2_on_ms;
+    uint16_t min_off_ms;
+    uint16_t reserved;
+    uint32_t checksum;
+};
+static_assert(sizeof(StationConfigBlob) <= FLASH_PAGE_SIZE, "StationConfigBlob must fit in one flash page");
+
+static uint32_t stationConfigChecksum(const StationConfigBlob &b)
+{
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(&b);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < offsetof(StationConfigBlob, checksum); ++i)
+    {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static pegatron_station_config currentStationConfig()
+{
+    pegatron_station_config cfg{};
+    cfg.l_min_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.l_min_mm));
+    cfg.l_max_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.l_max_mm));
+    cfg.m_min_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.m_min_mm));
+    cfg.m_max_mm_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.m_max_mm));
+    cfg.s1_on_ms = static_cast<uint16_t>(stations[0].on_time_ms);
+    cfg.s2_on_ms = static_cast<uint16_t>(stations[1].on_time_ms);
+    cfg.min_off_ms = static_cast<uint16_t>(station_min_off_ms);
+    cfg.known = true;
+    return cfg;
+}
+
+static bool sameStationConfig(const pegatron_station_config &a, const pegatron_station_config &b)
+{
+    return a.known && b.known &&
+           a.l_min_mm_x10 == b.l_min_mm_x10 &&
+           a.l_max_mm_x10 == b.l_max_mm_x10 &&
+           a.m_min_mm_x10 == b.m_min_mm_x10 &&
+           a.m_max_mm_x10 == b.m_max_mm_x10 &&
+           a.s1_on_ms == b.s1_on_ms &&
+           a.s2_on_ms == b.s2_on_ms &&
+           a.min_off_ms == b.min_off_ms;
+}
+
+static void flashWriteCfgPage(void *page)
+{
+    flash_range_erase(CFG_FLASH_OFFSET, FLASH_SECTOR_SIZE);
+    flash_range_program(CFG_FLASH_OFFSET, static_cast<const uint8_t *>(page), FLASH_PAGE_SIZE);
+}
+
+static void saveStationConfigToFlash()
+{
+    const pegatron_station_config cur = currentStationConfig();
+    StationConfigBlob blob{};
+    blob.magic = CFG_FLASH_MAGIC;
+    blob.version = CFG_FLASH_VERSION;
+    blob.l_min_x10 = cur.l_min_mm_x10;
+    blob.l_max_x10 = cur.l_max_mm_x10;
+    blob.m_min_x10 = cur.m_min_mm_x10;
+    blob.m_max_x10 = cur.m_max_mm_x10;
+    blob.s1_on_ms = cur.s1_on_ms;
+    blob.s2_on_ms = cur.s2_on_ms;
+    blob.min_off_ms = cur.min_off_ms;
+    blob.checksum = stationConfigChecksum(blob);
+
+    uint8_t page[FLASH_PAGE_SIZE];
+    memset(page, 0xFF, sizeof page);
+    memcpy(page, &blob, sizeof blob);
+
+    int rc = PICO_OK;
+    if (core1_network_started)
+    {
+        rc = flash_safe_execute(flashWriteCfgPage, page, 1000);
+    }
+    else
+    {
+        const uint32_t irq = save_and_disable_interrupts();
+        flashWriteCfgPage(page);
+        restore_interrupts(irq);
+    }
+    if (rc == PICO_OK)
+        printf("[CFG] Da luu cau hinh vao Flash.\n");
+    else
+        printf("[CFG] CANH BAO: Khong luu duoc Flash (rc=%d).\n", rc);
+}
+
 static bool applyStationConfig(double l_min, double l_max, double m_min, double m_max,
                                uint32_t s1_on, uint32_t s1_td,
-                               uint32_t s2_on, uint32_t s2_td, uint32_t min_off)
+                               uint32_t s2_on, uint32_t s2_td, uint32_t min_off,
+                               bool persist_flash = false)
 {
     if (system_fsm.state() != sorter_core::SystemState::Idle ||
         !sorter_core::is_finite(l_min) || !sorter_core::is_finite(l_max) ||
@@ -1431,6 +1668,7 @@ static bool applyStationConfig(double l_min, double l_max, double m_min, double 
     {
         return false;
     }
+    station_min_off_ms = min_off;
     const uint32_t on_vals[2] = {s1_on, s2_on};
     const uint32_t td_vals[2] = {s1_td, s2_td};
     for (int i = 0; i < 2; ++i)
@@ -1465,7 +1703,66 @@ static bool applyStationConfig(double l_min, double l_max, double m_min, double 
            l_min, l_max, m_min, m_max,
            (unsigned long)s1_on, (unsigned long)s1_td,
            (unsigned long)s2_on, (unsigned long)s2_td, (unsigned long)min_off);
+    if (persist_flash)
+        saveStationConfigToFlash();
     return true;
+}
+
+static void loadStationConfigFromFlash()
+{
+    StationConfigBlob blob{};
+    memcpy(&blob, reinterpret_cast<const void *>(XIP_BASE + CFG_FLASH_OFFSET), sizeof blob);
+    if (blob.magic != CFG_FLASH_MAGIC || blob.version != CFG_FLASH_VERSION ||
+        blob.checksum != stationConfigChecksum(blob))
+    {
+        return;
+    }
+    if (applyStationConfig(blob.l_min_x10 / 10.0, blob.l_max_x10 / 10.0,
+                           blob.m_min_x10 / 10.0, blob.m_max_x10 / 10.0,
+                           blob.s1_on_ms, 0, blob.s2_on_ms, 0, blob.min_off_ms, false))
+    {
+        printf("[CFG] Da nap cau hinh luu san tu Flash.\n");
+    }
+}
+
+static void runConfigs()
+{
+    pegatron_station_config msg{};
+    while (queue_try_remove(&config_queue, &msg))
+    {
+        pegatron_config_ack ack{};
+        const pegatron_station_config cur = currentStationConfig();
+        if (sameStationConfig(msg, cur))
+        {
+            ack.ok = true;
+            snprintf(ack.reason, sizeof ack.reason, "OK");
+            ack.config = cur;
+            queue_try_add(&config_ack_queue, &ack);
+            continue;
+        }
+        const bool ok = applyStationConfig(
+            msg.l_min_mm_x10 / 10.0, msg.l_max_mm_x10 / 10.0,
+            msg.m_min_mm_x10 / 10.0, msg.m_max_mm_x10 / 10.0,
+            msg.s1_on_ms, 0, msg.s2_on_ms, 0, msg.min_off_ms, true);
+        if (ok)
+        {
+            ack.ok = true;
+            snprintf(ack.reason, sizeof ack.reason, "OK");
+        }
+        else
+        {
+            ack.ok = false;
+            const auto st = system_fsm.state();
+            const char *reason = st == sorter_core::SystemState::Running ? "SORTING_ACTIVE"
+                               : st == sorter_core::SystemState::Estop   ? "ESTOP_ACTIVE"
+                               : st == sorter_core::SystemState::Fault   ? "FAULT_ACTIVE"
+                                                                         : "BAD_CONFIG";
+            snprintf(ack.reason, sizeof ack.reason, "%s", reason);
+            printf("[CFG] TU CHOI qua MQTT: %s\n", reason);
+        }
+        ack.config = currentStationConfig();
+        queue_try_add(&config_ack_queue, &ack);
+    }
 }
 
 static void handleSerialCommands()
@@ -1492,7 +1789,7 @@ static void handleSerialCommands()
                 {
                     ok = applyStationConfig(v1, v2, v3, v4,
                                             (uint32_t)a, (uint32_t)b,
-                                            (uint32_t)c, (uint32_t)d, (uint32_t)e);
+                                            (uint32_t)c, (uint32_t)d, (uint32_t)e, true);
                 }
                 else if (sscanf(cfg_buf, "%lf %lf %lu %lu %lu %lu %lu",
                                 &v1, &v2, &a, &b, &c, &d, &e) == 7 &&
@@ -1500,7 +1797,7 @@ static void handleSerialCommands()
                 {
                     ok = applyStationConfig(v2, 200.0, v1, v2,
                                             (uint32_t)a, (uint32_t)b,
-                                            (uint32_t)c, (uint32_t)d, (uint32_t)e);
+                                            (uint32_t)c, (uint32_t)d, (uint32_t)e, true);
                 }
                 if (!ok)
                     printf("[CFG] ERR: %s\n", cfg_buf);
@@ -1606,6 +1903,13 @@ static void handleSerialCommands()
                    (unsigned)s.servo_us, (unsigned)s.servo_home_us, (unsigned)s.servo_push_us,
                    (unsigned long)s.servo_gate.push_ms, (unsigned long)s.missed_count);
         }
+        const auto bs = belt_speed.snapshot(beltSpeedRunning());
+        printf("[SPEED] v=%.1f mm/s (%.2f cm/s) | last=%.1f | src=%u | cal=%u | d_eff=%.1f mm | n=%lu\n",
+               bs.speed_known ? bs.speed_mm_s : 0.0,
+               bs.speed_known ? bs.speed_mm_s / 10.0 : 0.0,
+               bs.last_known ? bs.last_mm_s : 0.0,
+               (unsigned)bs.source, bs.calibrated ? 1u : 0u, bs.effective_lm_mm,
+               (unsigned long)bs.sample_count);
     }
     else if (ch == '?' || ch == 'h' || ch == 'H')
     {
@@ -1663,7 +1967,7 @@ int main()
         cfg.m_max_mm = M_HEIGHT_MAX_MM;
         cfg.s_min_mm = S_HEIGHT_MIN_MM;
         cfg.min_valid_samples = MIN_VALID_SAMPLES;
-        cfg.clear_samples = 2;
+        cfg.clear_samples = 4;
         cfg.max_valid_distance_mm = static_cast<double>(MAX_VALID_RANGE_MM);
         s.detector_cfg = cfg;
         if (!s.detector.set_config(s.detector_cfg))
@@ -1696,6 +2000,7 @@ int main()
         printf("[BOOT] De BANG TAI TRONG: tu do H0...\n");
         runCalibC1();
     }
+    loadStationConfigFromFlash();
 #if AUTO_START_ON_BOOT
     {
         const bool estop = estopTriggered();
@@ -1719,14 +2024,17 @@ int main()
         queue_init(&snapshot_queue, sizeof(pegatron_snapshot), 4);
         queue_init(&command_queue, sizeof(pegatron_command), 4);
         queue_init(&ack_queue, sizeof(pegatron_ack), 4);
+        queue_init(&config_queue, sizeof(pegatron_station_config), 2);
+        queue_init(&config_ack_queue, sizeof(pegatron_config_ack), 2);
         flash_safe_execute_core_init(); // Lets core 1 save Wi-Fi credentials to flash.
+        core1_network_started = true;
         multicore_launch_core1_with_stack(networkWorker, network_stack, sizeof network_stack);
     }
     else
     {
         printf("[NET] Wi-Fi tam tat: %s\n", ENABLE_WIFI ? "UF2 chua co SSID" : "ENABLE_WIFI=0");
     }
-    uint32_t last_print = 0, last_snapshot = 0;
+    uint32_t last_print = 0, last_snapshot = 0, last_lag_log = 0;
 
     while (true)
     {
@@ -1737,17 +2045,22 @@ int main()
         const uint32_t t0 = millis();
         stationUpdate(stations[0]);
         const uint32_t t1 = millis();
+#if USE_SORTER_ENGINE
+        pollControls();
+#endif
         stationUpdate(stations[1]);
         const uint32_t t2 = millis();
 
-        if (t1 - t0 >= 25)
+        if (t1 - t0 >= 40 && t1 - last_lag_log >= 2000)
         {
-            printf("[LOG-LAG] TRAM1 chiem CPU %lu ms (sensor_ok=%d) -> Gay tre nut bam!\n",
+            last_lag_log = t1;
+            printf("[LOG-LAG] TRAM1 chiem CPU %lu ms (sensor_ok=%d)\n",
                    (unsigned long)(t1 - t0), stations[0].sensor_ok ? 1 : 0);
         }
-        if (t2 - t1 >= 25)
+        if (t2 - t1 >= 40 && t2 - last_lag_log >= 2000)
         {
-            printf("[LOG-LAG] TRAM2 chiem CPU %lu ms (sensor_ok=%d) -> Gay tre nut bam!\n",
+            last_lag_log = t2;
+            printf("[LOG-LAG] TRAM2 chiem CPU %lu ms (sensor_ok=%d)\n",
                    (unsigned long)(t2 - t1), stations[1].sensor_ok ? 1 : 0);
         }
 
@@ -1758,9 +2071,14 @@ int main()
             printStatus();
         }
         if (network_enabled)
+        {
             runCommands();
+            runConfigs();
+        }
 #if USE_SORTER_ENGINE
         pollControls();
+        if (!beltSpeedRunning())
+            belt_speed.on_belt_stopped();
 #endif
         if (network_enabled && now - last_snapshot >= 100)
         {

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import Dashboard, app, wall_time
 from broker.dev_broker import make_broker
-from protocol import Ack, Command, CommandInput, WifiConnectInput
+from protocol import Ack, Command, CommandInput, ConfigAck, Telemetry, WifiConnectInput
 from simulator import SimulatedSorter, calibration, simulated_wifi
 
 
@@ -273,6 +273,83 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(calibration([80.0] * 49, 80.0)[1], "TOO_FEW_SAMPLES")
         self.assertEqual(calibration([80.0] * 49 + [84.0], 80.0)[1], "UNSTABLE_SURFACE")
         self.assertEqual(calibration([86.0] * 50, 80.0)[1], "REFERENCE_OUT_OF_RANGE")
+
+    def test_simulator_belt_speed_transitions(self):
+        sim = SimulatedSorter("normal", now=0)
+        sim.start_link("link1")
+        stopped = sim.telemetry(0.1)["belt"]
+        self.assertEqual(stopped["source"], "stopped")
+        self.assertEqual(stopped["speed_mm_s"], 0.0)
+
+        sim.command(self.command(sim, "ENABLE_SORTING"), 0.2)
+        waiting = sim.telemetry(0.25)["belt"]
+        self.assertEqual(waiting["source"], "waiting")
+        self.assertIsNone(waiting["speed_mm_s"])
+
+        # Sequence SML produces S at t=0.4 -> calibrated tof_pair, then M -> tof_pair, then L -> tof_lm393
+        sim.tick(0.45)
+        s_belt = sim.telemetry(0.45)["belt"]
+        self.assertEqual(s_belt["source"], "tof_pair")
+        self.assertTrue(s_belt["calibrated"])
+        self.assertEqual(s_belt["speed_mm_s"], 72.5)
+
+        sim.tick(0.65)
+        sim.tick(0.86)
+        l_belt = sim.telemetry(0.86)["belt"]
+        self.assertEqual(l_belt["source"], "tof_lm393")
+        self.assertTrue(l_belt["calibrated"])
+        self.assertEqual(l_belt["speed_mm_s"], 73.2)
+
+    def test_simulator_config_sync_and_idle_guard(self):
+        sim = SimulatedSorter("normal", now=0)
+        sim.start_link("link1")
+        sim.command(self.command(sim, "ENABLE_SORTING"), 0.1)
+        new_cfg = {
+            "l_min_mm": 25.0, "l_max_mm": 95.0,
+            "m_min_mm": 15.0, "m_max_mm": 25.0,
+            "station_1_on_ms": 280, "station_1_delay_ms": 0,
+            "station_2_on_ms": 320, "station_2_delay_ms": 0,
+            "min_off_ms": 120,
+        }
+        # Rejected while sorting is active.
+        self.assertFalse(sim.apply_config(new_cfg, 0.2))
+        ack_leaf, ack_payload, _ = sim.drain(0.2)[-1]
+        self.assertEqual(ack_leaf, "config/ack")
+        rejected = ConfigAck.model_validate_json(ack_payload)
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.reason, "NOT_IDLE")
+        self.assertEqual(sim.telemetry(0.2)["config"]["l_min_mm"], 28.0)
+
+        # Accepted once paused (IDLE).
+        sim.command(self.command(sim, "PAUSE_SORTING"), 0.3)
+        self.assertTrue(sim.apply_config(new_cfg, 0.4))
+        ack_leaf, ack_payload, _ = sim.drain(0.4)[-1]
+        self.assertEqual(ack_leaf, "config/ack")
+        accepted = ConfigAck.model_validate_json(ack_payload)
+        self.assertTrue(accepted.ok)
+        self.assertEqual(accepted.reason, "OK")
+        tel = Telemetry.model_validate(sim.telemetry(0.4))
+        self.assertEqual(tel.config.l_min_mm, 25.0)
+        self.assertEqual(tel.config.station_1_on_ms, 280)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            dash = Dashboard("sorter-sim", Path(tmp) / "cfg.sqlite3")
+            try:
+                dash.broker_status(True)
+                dash.save_config(new_cfg)
+                self.assertTrue(dash.status()["config_pending"])
+                dash.handle_message("config/ack", ack_payload)
+                status = dash.status()
+                self.assertFalse(status["config_pending"])
+                self.assertTrue(status["config_ack"]["ok"])
+                self.assertEqual(status["config_ack"]["config"]["station_2_on_ms"], 320)
+                with patch.object(app.state, "dashboard", dash, create=True):
+                    html = TestClient(app, base_url="http://localhost").get("/").text
+                    self.assertIn('id="cfg-edit-1"', html)
+                    self.assertIn('id="cfg-edit-2"', html)
+                    self.assertIn('id="cfg-sync"', html)
+            finally:
+                dash.store.db.close()
 
 
 class BrokerIntegrationTest(unittest.TestCase):

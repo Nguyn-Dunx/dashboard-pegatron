@@ -59,6 +59,7 @@ target_include_directories(BangTaiPhanLoai PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}
         ${PEGATRON_FIRMWARE_DIR}
 )
+target_compile_definitions(BangTaiPhanLoai PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=2000)
 
 # Add any user requested libraries
 target_link_libraries(BangTaiPhanLoai 

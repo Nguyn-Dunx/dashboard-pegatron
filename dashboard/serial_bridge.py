@@ -25,6 +25,16 @@ DIST_RE = re.compile(r"d=\s*(?P<dist>----|\d+)mm\s*\[\s*(?P<state>[A-Z0-9_?]+)\s
 PASS_S_RE = re.compile(r"\[TRAM2\]\s+QUA TRAM:.*size=S\s*->\s*PASS")
 CALIB_C1_RE = re.compile(r"\[TRAM(?P<st>[12])\]\s+CALIB C1\b.*H0=(?P<h0>[0-9.]+)mm")
 TEST_ACT_RE = re.compile(r"\[TRAM(?P<st>[12])\]\s+TEST: servo day\b")
+SPEED_RE = re.compile(
+    r"^\[SPEED\]\s+(?P<kind>Chuan 2 ToF \(290mm\)|ToF1->LM393):\s+(?P<speed>\d+(?:\.\d+)?)\s+mm/s"
+    r".*?d_eff(?:\s+LM393)?=(?P<eff>\d+(?:\.\d+)?)\s+mm(?P<est>\s+\[tam tinh\])?"
+)
+CFG_OK_RE = re.compile(
+    r"^\[CFG\]\s+OK\s+L=\[(?P<l_min>\d+(?:\.\d+)?),(?P<l_max>\d+(?:\.\d+)?)\]\s+"
+    r"M=\[(?P<m_min>\d+(?:\.\d+)?),(?P<m_max>\d+(?:\.\d+)?)\]\s+"
+    r"S1=\(on=(?P<s1_on>\d+),td=(?P<s1_td>\d+)\)\s+"
+    r"S2=\(on=(?P<s2_on>\d+),td=(?P<s2_td>\d+)\)\s+OFF=(?P<min_off>\d+)"
+)
 
 
 def _perm(allowed: bool, reason: str = "OK") -> dict[str, Any]:
@@ -75,6 +85,27 @@ class SerialState:
         self.mode = "sorting"
         self.trays = {"S": 0, "M": 0, "L": 0}
         self.faults: list[str] = []
+        self.belt: dict[str, Any] = {
+            "speed_mm_s": None,
+            "last_mm_s": None,
+            "calibrated": False,
+            "source": "waiting",
+            "distance_mm": 290.0,
+            "effective_lm_mm": 95.0,
+            "sample_count": 0,
+        }
+        self.config: dict[str, Any] = {
+            "l_min_mm": 28.0,
+            "l_max_mm": 100.0,
+            "m_min_mm": 18.0,
+            "m_max_mm": 28.0,
+            "station_1_on_ms": 300,
+            "station_1_delay_ms": 0,
+            "station_2_on_ms": 300,
+            "station_2_delay_ms": 0,
+            "min_off_ms": 120,
+        }
+        self.last_config_ack: dict[str, Any] | None = None
         self.stations: dict[int, dict[str, Any]] = {
             1: {
                 "distance_mm": None,
@@ -147,17 +178,41 @@ class SerialState:
         if "[CLI] -> PAUSE" in text:
             self.mode = "idle"
             self.control_epoch += 1
+            self.belt["source"] = "stopped"
+            self.belt["speed_mm_s"] = 0.0
             self._refresh_faults()
             return True
         if "[CLI] -> START: RUNNING" in text:
             self.mode = "sorting"
             self.control_epoch += 1
+            self.belt["source"] = "waiting"
+            self.belt["speed_mm_s"] = None
             self._refresh_faults()
             return True
         if "LOI QUA NHIET" in text or "-> FAULT!" in text:
             self.mode = "fault"
             self.control_epoch += 1
+            self.belt["source"] = "stopped"
+            self.belt["speed_mm_s"] = 0.0
             self._refresh_faults()
+            return True
+
+        speed_m = SPEED_RE.search(text)
+        if speed_m:
+            v_mm_s = round(float(speed_m.group("speed")), 1)
+            d_eff = round(float(speed_m.group("eff")), 1)
+            is_pair = speed_m.group("kind").startswith("Chuan 2 ToF")
+            self.belt["speed_mm_s"] = 0.0 if self.mode != "sorting" else v_mm_s
+            self.belt["last_mm_s"] = v_mm_s
+            self.belt["effective_lm_mm"] = d_eff
+            self.belt["sample_count"] += 1
+            if is_pair:
+                self.belt["calibrated"] = True
+                self.belt["source"] = "tof_pair" if self.mode == "sorting" else "stopped"
+            else:
+                if not speed_m.group("est"):
+                    self.belt["calibrated"] = True
+                self.belt["source"] = "tof_lm393" if self.mode == "sorting" else "stopped"
             return True
 
         calib_m = CALIB_C1_RE.search(text)
@@ -185,6 +240,27 @@ class SerialState:
             self._update_station_segment(1, status_m.group("s1"))
             self._update_station_segment(2, status_m.group("s2"))
             self._refresh_faults()
+            return True
+
+        cfg_m = CFG_OK_RE.search(text)
+        if cfg_m:
+            self.config = {
+                "l_min_mm": round(float(cfg_m.group("l_min")), 1),
+                "l_max_mm": round(float(cfg_m.group("l_max")), 1),
+                "m_min_mm": round(float(cfg_m.group("m_min")), 1),
+                "m_max_mm": round(float(cfg_m.group("m_max")), 1),
+                "station_1_on_ms": int(cfg_m.group("s1_on")),
+                "station_1_delay_ms": int(cfg_m.group("s1_td")),
+                "station_2_on_ms": int(cfg_m.group("s2_on")),
+                "station_2_delay_ms": int(cfg_m.group("s2_td")),
+                "min_off_ms": int(cfg_m.group("min_off")),
+            }
+            self.last_config_ack = {"schema_version": 1, "ok": True, "reason": "OK", "config": dict(self.config)}
+            return True
+
+        if text.startswith("[CFG] ERR:") or "[CFG] TU CHOI" in text:
+            reason = "NOT_IDLE" if "NOT_IDLE" in text else "BAD_CONFIG"
+            self.last_config_ack = {"schema_version": 1, "ok": False, "reason": reason, "config": dict(self.config)}
             return True
 
         return False
@@ -244,6 +320,12 @@ class SerialState:
                 "M": int(self.trays["M"]),
                 "L": int(self.trays["L"]),
             },
+            "belt": {
+                **self.belt,
+                "speed_mm_s": 0.0 if self.mode != "sorting" else self.belt["speed_mm_s"],
+                "source": "stopped" if self.mode != "sorting" else self.belt["source"],
+            },
+            "config": dict(self.config),
             "permissions": {
                 "ENABLE_SORTING": enable_perm,
                 "PAUSE_SORTING": pause_perm,
@@ -490,7 +572,9 @@ def run_bridge(port: str, baud: int, device_id: str, broker_host: str,
             return
         if msg.topic == f"{state.prefix}/config/set":
             data = format_config_command(cmd)
-            if data is not None:
+            if data is None:
+                publish("config/ack", {"schema_version": 1, "ok": False, "reason": "BAD_CONFIG", "config": dict(state.config)}, qos=1)
+            else:
                 latest_config_cmd[0] = data
                 if serial_holder["port"] is not None:
                     try:
@@ -577,7 +661,10 @@ def run_bridge(port: str, baud: int, device_id: str, broker_host: str,
                 print(f"[PICO] {line}", flush=True)
                 if line:
                     publish("console", {"line": line[:4096]})
+                state.last_config_ack = None
                 if state.parse_line(line):
+                    if state.last_config_ack is not None:
+                        publish("config/ack", state.last_config_ack, qos=1)
                     publish("telemetry", state.build_telemetry())
                     last_publish = time.monotonic()
             elif time.monotonic() - last_publish >= 1.0:

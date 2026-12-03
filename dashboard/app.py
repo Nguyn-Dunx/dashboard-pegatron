@@ -22,7 +22,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from firmware_build import ACTIVE_STATES, ARTIFACT, PROVISION_TIMEOUT, FirmwareBuilder
 from protocol import (ACTIONS, FRESH_SECONDS, WIFI_SECONDS, Ack, Availability, Command, CommandInput,
-                      Event, StrictModel, Telemetry, WifiConnectInput, WifiResult, topic_prefix)
+                      ConfigAck, Event, StrictModel, Telemetry, WifiConnectInput, WifiResult, topic_prefix)
 from storage import Store
 from windows_wifi import (get_current_windows_ssid, get_current_windows_wifi, get_current_windows_wifi_ipv4,
                           scan_windows_networks)
@@ -116,6 +116,8 @@ class Dashboard:
         self.fresh_at = None
         self.online_link = None
         self.broker_connected = False
+        self.config_ack = None
+        self.config_pending = False
         self.config_path = path.with_name(f"{device_id}_config.json")
         self.station_config = self._load_config()
 
@@ -136,6 +138,8 @@ class Dashboard:
         validated = StationConfigInput.model_validate(cfg).model_dump()
         with self.lock:
             self.station_config = validated
+            self.config_pending = True
+            self.config_ack = None
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(json.dumps(validated, indent=2), encoding="utf-8")
             return dict(self.station_config)
@@ -145,6 +149,8 @@ class Dashboard:
             self.broker_connected = connected
             self.online_link = None
             self.fresh_at = None
+            if not connected:
+                self.config_pending = False
 
     def fresh(self):
         return (self.broker_connected and self.online_link is not None and self.latest is not None
@@ -152,6 +158,9 @@ class Dashboard:
                 and time.monotonic() - self.fresh_at < FRESH_SECONDS)
 
     def handle_message(self, leaf, payload, retained=False):
+        if leaf == "config/ack" and not retained and len(payload) <= 4096:
+            self.handle_config_ack(payload)
+            return
         if leaf == "console" and not retained and len(payload) <= 8192:
             try:
                 data = json.loads(payload)
@@ -199,6 +208,23 @@ class Dashboard:
                 self.store.record_event(now, message)
             elif isinstance(message, Ack):
                 self.store.record_ack(now, message)
+
+    def handle_config_ack(self, payload):
+        try:
+            message = ConfigAck.model_validate_json(payload)
+        except ValidationError:
+            LOG.warning("Invalid MQTT payload on config/ack")
+            return
+        with self.lock:
+            if not self.broker_connected:
+                return
+            self.config_pending = False
+            self.config_ack = {
+                "ok": message.ok,
+                "reason": message.reason,
+                "config": message.config.model_dump() if message.config else None,
+                "at": wall_time(),
+            }
 
     def wifi_result(self, payload):
         try:
@@ -278,7 +304,10 @@ class Dashboard:
                     "confirmed_per_second": self.store.recent_rate(self.received_at, sample) if online else None,
                     "active_run": run, "run_counts": self.store.run_totals(run, now, trays),
                     "run_elapsed_seconds": max(0, now - run["started_at"]) if run else None,
-                    "run_sorting_seconds": self.store.sorting_seconds(run, now)}
+                    "run_sorting_seconds": self.store.sorting_seconds(run, now),
+                    "station_config": dict(self.station_config),
+                    "config_pending": self.config_pending,
+                    "config_ack": self.config_ack}
 
     def send(self, request, publish):
         with self.lock:
@@ -333,7 +362,9 @@ class Bridge:
             client.disconnect()
             return
         client.subscribe([(f"{self.dashboard.prefix}/{leaf}", int(leaf != "telemetry")) for leaf in MESSAGES]
-                         + [(f"{self.dashboard.prefix}/wifi/result", 1), (f"{self.dashboard.prefix}/console", 0)])
+                         + [(f"{self.dashboard.prefix}/wifi/result", 1),
+                            (f"{self.dashboard.prefix}/config/ack", 1),
+                            (f"{self.dashboard.prefix}/console", 0)])
         self.dashboard.broker_status(True)
         self.publish(json.dumps(self.dashboard.get_config()), "config/set", retain=True)
 
@@ -471,8 +502,12 @@ def get_config(request: Request):
 @app.post("/api/config")
 def save_config(data: StationConfigInput, request: Request):
     local_write(request)
-    saved = request.app.state.dashboard.save_config(data.model_dump())
+    dashboard = request.app.state.dashboard
+    saved = dashboard.save_config(data.model_dump())
     published = request.app.state.bridge.publish(json.dumps(saved), "config/set", retain=True)
+    if not published:
+        with dashboard.lock:
+            dashboard.config_pending = False
     return {"ok": True, "config": saved, "published": published}
 
 

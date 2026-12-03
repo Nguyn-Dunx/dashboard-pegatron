@@ -10,6 +10,7 @@ FRESH_SECONDS = 3
 COMMAND_SECONDS = 5
 Action = Literal["ENABLE_SORTING", "PAUSE_SORTING", "TEST_PUSHER", "CALIBRATE_TOF"]
 Mode = Literal["idle", "sorting", "maintenance", "fault"]
+SpeedSource = Literal["stopped", "waiting", "tof_lm393", "tof_pair"]
 Token = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 Counter = Annotated[int, Field(ge=0, le=2**53 - 1)]
 StationId = Annotated[int, Field(ge=1, le=2)]
@@ -44,6 +45,34 @@ class TrayCounts(StrictModel):
     S: Counter | None
     M: Counter | None
     L: Counter | None
+
+
+class BeltSpeed(StrictModel):
+    speed_mm_s: Annotated[float, Field(ge=0, le=2000, allow_inf_nan=False)] | None = None
+    last_mm_s: Annotated[float, Field(ge=0, le=2000, allow_inf_nan=False)] | None = None
+    calibrated: bool = False
+    source: SpeedSource = "waiting"
+    distance_mm: Annotated[float, Field(gt=0, le=5000, allow_inf_nan=False)] = 290.0
+    effective_lm_mm: Annotated[float, Field(gt=0, le=2000, allow_inf_nan=False)] | None = None
+    sample_count: Counter = 0
+
+
+class StationConfig(StrictModel):
+    l_min_mm: Annotated[float, Field(ge=0, le=300, allow_inf_nan=False)]
+    l_max_mm: Annotated[float, Field(ge=0, le=300, allow_inf_nan=False)]
+    m_min_mm: Annotated[float, Field(ge=0, le=300, allow_inf_nan=False)]
+    m_max_mm: Annotated[float, Field(ge=0, le=300, allow_inf_nan=False)]
+    station_1_on_ms: Annotated[int, Field(ge=0, le=5000)]
+    station_1_delay_ms: Annotated[int, Field(ge=0, le=5000)]
+    station_2_on_ms: Annotated[int, Field(ge=0, le=5000)]
+    station_2_delay_ms: Annotated[int, Field(ge=0, le=5000)]
+    min_off_ms: Annotated[int, Field(ge=0, le=5000)]
+
+
+class ConfigAck(Versioned):
+    ok: bool
+    reason: Message
+    config: StationConfig | None = None
 
 
 class Permission(StrictModel):
@@ -81,6 +110,8 @@ class Telemetry(Versioned):
     station_1: Station
     station_2: Station
     trays: TrayCounts
+    belt: BeltSpeed | None = None
+    config: StationConfig | None = None
     permissions: Permissions
 
 

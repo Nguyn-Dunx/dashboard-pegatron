@@ -257,6 +257,44 @@ class SerialBridgeTests(unittest.TestCase):
             finally:
                 reloaded.store.db.close()
 
+    def test_speed_logs_and_pause_update_belt_telemetry(self):
+        st = SerialState(device_id="pico-01", default_h0=82.0)
+        self.assertTrue(st.parse_line("[SPEED] ToF1->LM393: 73.1 mm/s (7.31 cm/s) | d_eff=95.0 mm [tam tinh]"))
+        tel1 = Telemetry.model_validate(st.build_telemetry())
+        self.assertEqual(tel1.belt.source, "tof_lm393")
+        self.assertFalse(tel1.belt.calibrated)
+        self.assertEqual(tel1.belt.speed_mm_s, 73.1)
+
+        self.assertTrue(st.parse_line("[SPEED] Chuan 2 ToF (290mm): 72.5 mm/s (7.25 cm/s) | d_eff LM393=94.3 mm"))
+        tel2 = Telemetry.model_validate(st.build_telemetry())
+        self.assertEqual(tel2.belt.source, "tof_pair")
+        self.assertTrue(tel2.belt.calibrated)
+        self.assertEqual(tel2.belt.effective_lm_mm, 94.3)
+        self.assertEqual(tel2.belt.sample_count, 2)
+
+        self.assertTrue(st.parse_line("[CLI] -> PAUSE (IDLE)"))
+        tel3 = Telemetry.model_validate(st.build_telemetry())
+        self.assertEqual(tel3.belt.source, "stopped")
+        self.assertEqual(tel3.belt.speed_mm_s, 0.0)
+        self.assertEqual(tel3.belt.last_mm_s, 72.5)
+
+    def test_cfg_logs_update_config_telemetry_and_ack(self):
+        st = SerialState(device_id="pico-01", default_h0=82.0)
+        self.assertTrue(st.parse_line("[CFG] OK L=[25.0,95.0] M=[15.0,25.0] S1=(on=280,td=0) S2=(on=320,td=0) OFF=120"))
+        self.assertIsNotNone(st.last_config_ack)
+        self.assertTrue(st.last_config_ack["ok"])
+        tel = Telemetry.model_validate(st.build_telemetry())
+        self.assertEqual(tel.config.l_min_mm, 25.0)
+        self.assertEqual(tel.config.l_max_mm, 95.0)
+        self.assertEqual(tel.config.m_min_mm, 15.0)
+        self.assertEqual(tel.config.m_max_mm, 25.0)
+        self.assertEqual(tel.config.station_1_on_ms, 280)
+        self.assertEqual(tel.config.station_2_on_ms, 320)
+
+        self.assertTrue(st.parse_line("[CFG] TU CHOI qua MQTT: NOT_IDLE"))
+        self.assertFalse(st.last_config_ack["ok"])
+        self.assertEqual(st.last_config_ack["reason"], "NOT_IDLE")
+
 
 if __name__ == "__main__":
     unittest.main()

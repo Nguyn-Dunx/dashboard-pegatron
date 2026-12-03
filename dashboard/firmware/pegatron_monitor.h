@@ -25,6 +25,41 @@ typedef struct {
     char reason[24];           // "OK" when executed.
 } pegatron_ack;
 typedef enum { PEGATRON_UNKNOWN, PEGATRON_FALSE, PEGATRON_TRUE } pegatron_flag;
+typedef enum {
+    PEGATRON_SPEED_STOPPED = 0,
+    PEGATRON_SPEED_WAITING = 1,
+    PEGATRON_SPEED_TOF_LM393 = 2,
+    PEGATRON_SPEED_TOF_PAIR = 3
+} pegatron_speed_source;
+
+typedef struct {
+    uint16_t l_min_mm_x10;
+    uint16_t l_max_mm_x10;
+    uint16_t m_min_mm_x10;
+    uint16_t m_max_mm_x10;
+    uint16_t s1_on_ms;
+    uint16_t s2_on_ms;
+    uint16_t min_off_ms;
+    bool known;
+} pegatron_station_config;
+
+typedef struct {
+    bool ok;
+    char reason[24];
+    pegatron_station_config config;
+} pegatron_config_ack;
+
+typedef struct {
+    bool speed_known;
+    int32_t speed_mm_s_x10;
+    bool last_known;
+    int32_t last_mm_s_x10;
+    bool calibrated;
+    pegatron_speed_source source;
+    uint16_t distance_mm;
+    uint16_t effective_lm_mm_x10;
+    uint32_t sample_count;
+} pegatron_belt_speed;
 
 typedef struct {
     bool height_known;
@@ -49,6 +84,8 @@ typedef struct {
     const char *deny[6];
     bool tray_confirmed[3];    // S, M, L. True only for a commissioned sensor.
     uint32_t tray_count[3];
+    pegatron_belt_speed belt;
+    pegatron_station_config config;
 } pegatron_snapshot;
 
 typedef struct {
@@ -62,6 +99,8 @@ typedef struct {
     uint64_t wifi_profile_id;
     queue_t *commands;         // pegatron_command, monitor -> control core.
     queue_t *acks;             // pegatron_ack, control core -> monitor.
+    queue_t *configs;          // pegatron_station_config, monitor -> control core (optional).
+    queue_t *config_acks;      // pegatron_config_ack, control core -> monitor (optional).
 } pegatron_settings;
 
 // Settings strings must outlive the monitor. Call once on the network core.

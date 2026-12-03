@@ -36,12 +36,15 @@ public:
     void stopContinuous();
 
     bool dataReady();
+    bool lastI2cError() const { return i2c_error; }
+    void recoverInterrupt() { i2c_error = false; clearInterrupt(); }
     uint16_t read(bool blocking = false);
 
 private:
     i2c_inst_t *i2c;
     uint8_t     address;
     bool        i2c_error;
+    uint8_t     cached_int_pol = 0;
     InitDiagnostic init_diagnostic;
 
     bool checkTransfer(int result, int expected, uint16_t reg, const char *operation);

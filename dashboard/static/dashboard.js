@@ -24,6 +24,10 @@ const reasons = {
   ALREADY_SORTING: "Máy đang phân loại.",
   ALREADY_PAUSED: "Phân loại đang tạm dừng.",
   SORTING_ACTIVE: "Tạm dừng phân loại trước khi thử.",
+  NOT_IDLE: "Pico đang chạy băng tải (cần bấm Tạm dừng trước khi đổi cấu hình).",
+  BAD_CONFIG: "Thông số cấu hình không hợp lệ hoặc vượt giới hạn firmware.",
+  FLASH_ERROR: "Pico không ghi được cấu hình vào Flash.",
+  BUSY: "Hàng đợi cấu hình trên Pico đang bận.",
   NOT_SUPPORTED: "Firmware hiện tại chưa hỗ trợ thao tác này qua web.",
   STATION_BUSY: "Trạm đang xử lý một nhịp.",
   TOF_UNAVAILABLE: "Trạm chưa đọc được cảm biến ToF.",
@@ -178,6 +182,67 @@ function connection() {
   }
 }
 
+function renderBeltSpeed(live, sample) {
+  const badge = $("belt-speed-badge");
+  const belt = sample?.belt;
+  const fmtCm = mmPerS => value(mmPerS / 10, " cm/s");
+  const fmtMm = mmPerS => value(mmPerS, " mm/s");
+
+  if (!belt) {
+    badge.className = "badge neutral";
+    write("belt-speed-badge", live ? "Chưa hỗ trợ" : "Chờ dữ liệu");
+    write("belt-speed-cm", "—");
+    write("belt-speed-mm", "");
+    write("belt-speed-meta", "");
+    return;
+  }
+
+  const lastNote = belt.last_mm_s != null ? `Gần nhất: ${fmtCm(belt.last_mm_s)}` : "Chưa có lần đo";
+  if (!live) {
+    badge.className = "badge warning";
+    write("belt-speed-badge", "Ngoại tuyến");
+    write("belt-speed-cm", "—");
+    write("belt-speed-mm", "");
+    write("belt-speed-meta", lastNote);
+    return;
+  }
+
+  if (belt.source === "stopped" || sample.mode !== "sorting") {
+    badge.className = "badge neutral";
+    write("belt-speed-badge", "Băng đang dừng");
+    write("belt-speed-cm", "0 cm/s");
+    write("belt-speed-mm", "(0 mm/s)");
+    write("belt-speed-meta", belt.calibrated ? `${lastNote} · Đã hiệu chuẩn 29 cm` : lastNote);
+    return;
+  }
+
+  if (belt.source === "waiting" || belt.speed_mm_s == null) {
+    badge.className = "badge neutral";
+    write("belt-speed-badge", "Chờ phôi qua trạm");
+    write("belt-speed-cm", "—");
+    write("belt-speed-mm", "");
+    write("belt-speed-meta", belt.last_mm_s != null
+      ? `${lastNote} · Đang chờ phôi mới`
+      : "Chờ phôi qua ToF 1 → LM393 / ToF 2 (29 cm)");
+    return;
+  }
+
+  write("belt-speed-cm", fmtCm(belt.speed_mm_s));
+  write("belt-speed-mm", `(${fmtMm(belt.speed_mm_s)})`);
+  const effText = belt.effective_lm_mm != null ? `d_eff LM393: ${fmtMm(belt.effective_lm_mm)}` : "";
+  const countText = `${belt.sample_count || 0} mẫu`;
+  if (belt.source === "tof_pair") {
+    badge.className = "badge good";
+    write("belt-speed-badge", "Chuẩn 2 ToF · 29 cm");
+    write("belt-speed-meta", [effText, countText].filter(Boolean).join(" · "));
+  } else {
+    badge.className = "badge " + (belt.calibrated ? "good" : "warning");
+    write("belt-speed-badge", belt.calibrated ? "Nhanh ToF1–LM393 (đã hiệu chuẩn)" : "Ước lượng ToF1–LM393");
+    const extra = belt.calibrated ? "" : "Chờ S/M qua ToF 2 để hiệu chuẩn";
+    write("belt-speed-meta", [effText, countText, extra].filter(Boolean).join(" · "));
+  }
+}
+
 function renderStatus() {
   const sample = state?.snapshot;
   const source = $("source");
@@ -194,6 +259,8 @@ function renderStatus() {
   write("estop", sample?.estop == null ? "Chưa có dữ liệu" : sample.estop ? "Đang tác động" : "Không tác động");
   write("faults", sample ? sample.faults.map(describe).join(" · ") || "Không có lỗi" : "—");
   $("faults").className = sample?.faults?.length ? "fault-active" : "";
+  renderBeltSpeed(live, sample);
+  renderConfigSync();
   for (const i of [1, 2]) {
     const station = sample?.[`station_${i}`];
     const home = station?.home;
@@ -409,6 +476,116 @@ $("run-filter").addEventListener("change", event => {
 });
 
 let savedConfig = null;
+let configSaving = false;
+const editingStation = {1: false, 2: false};
+const stationFieldIds = {
+  1: ["cfg-l-min", "cfg-l-max", "cfg-s1-on"],
+  2: ["cfg-m-min", "cfg-m-max", "cfg-s2-on"],
+};
+
+function applyStationInputs(station, cfg) {
+  if (!cfg) return;
+  if (station === 1) {
+    $("cfg-l-min").value = cfg.l_min_mm;
+    $("cfg-l-max").value = cfg.l_max_mm;
+    $("cfg-s1-on").value = cfg.station_1_on_ms;
+  } else {
+    $("cfg-m-min").value = cfg.m_min_mm;
+    $("cfg-m-max").value = cfg.m_max_mm;
+    $("cfg-s2-on").value = cfg.station_2_on_ms;
+  }
+}
+
+function setStationEditing(station, editing) {
+  const allow = Boolean(editing && savedConfig);
+  editingStation[station] = allow;
+  for (const id of stationFieldIds[station]) $(id).disabled = !allow;
+  $(`cfg-box-${station}`).classList.toggle("editing", allow);
+  const btn = $(`cfg-edit-${station}`);
+  btn.textContent = allow ? "Hủy sửa" : "Sửa";
+  btn.setAttribute("aria-pressed", String(allow));
+  if (!allow && savedConfig) applyStationInputs(station, savedConfig);
+  updateConfigPreview();
+}
+
+function configsEqual(a, b) {
+  if (!a || !b) return false;
+  const keys10 = ["l_min_mm", "l_max_mm", "m_min_mm", "m_max_mm"];
+  for (const key of keys10) {
+    if (Math.round(Number(a[key]) * 10) !== Math.round(Number(b[key]) * 10)) return false;
+  }
+  const intKeys = ["station_1_on_ms", "station_1_delay_ms", "station_2_on_ms", "station_2_delay_ms", "min_off_ms"];
+  for (const key of intKeys) {
+    if (Math.round(Number(a[key] ?? 0)) !== Math.round(Number(b[key] ?? 0))) return false;
+  }
+  return true;
+}
+
+function renderConfigSync() {
+  const box = $("cfg-sync");
+  if (!box) return;
+  const active = state?.snapshot?.config ?? null;
+  const laptop = savedConfig ?? state?.station_config ?? null;
+  const ack = state?.config_ack ?? null;
+  const pending = Boolean(state?.config_pending);
+  const live = Boolean(isLive());
+
+  box.classList.remove("synced", "invalid");
+  if (!state) {
+    write("cfg-sync", "Đang kiểm tra kết nối với máy chủ dashboard.");
+    return;
+  }
+  if (!state.broker_connected) {
+    write("cfg-sync", "Chưa kết nối MQTT broker. Khi kết nối lại, dashboard sẽ tự đẩy cấu hình đang lưu xuống Pico.");
+    return;
+  }
+  if (!live) {
+    write("cfg-sync", "Pico ngoại tuyến — cấu hình đã giữ trên laptop & broker và sẽ tự đồng bộ + lưu Flash ngay khi Pico kết nối.");
+    return;
+  }
+  if (ack && ack.ok === false) {
+    box.classList.add("invalid");
+    const activeNote = active
+      ? ` Pico vẫn đang dùng L ${numbers.format(active.l_min_mm)}–${numbers.format(active.l_max_mm)} mm, M ${numbers.format(active.m_min_mm)}–${numbers.format(active.m_max_mm)} mm.`
+      : "";
+    write("cfg-sync", `Pico từ chối áp dụng: ${describe(ack.reason)}${activeNote}`);
+    return;
+  }
+  if (pending) {
+    write("cfg-sync", "Đã gửi cấu hình qua MQTT — đang chờ Pico xác nhận áp dụng & lưu Flash…");
+    return;
+  }
+  if (active && laptop && configsEqual(active, laptop)) {
+    box.classList.add("synced");
+    if (ack && ack.ok && configsEqual(ack.config, laptop)) {
+      write(
+        "cfg-sync",
+        `Đã đồng bộ với Pico & lưu Flash (lúc ${clock.format(ack.at * 1000)}): ` +
+        `L ${numbers.format(active.l_min_mm)}–${numbers.format(active.l_max_mm)} mm · ` +
+        `S 5–<${numbers.format(active.m_min_mm)} mm · M ${numbers.format(active.m_min_mm)}–${numbers.format(active.m_max_mm)} mm.`
+      );
+    } else {
+      write(
+        "cfg-sync",
+        `Pico đang chạy đúng cấu hình này: L ${numbers.format(active.l_min_mm)}–${numbers.format(active.l_max_mm)} mm · ` +
+        `S 5–<${numbers.format(active.m_min_mm)} mm · M ${numbers.format(active.m_min_mm)}–${numbers.format(active.m_max_mm)} mm ` +
+        `(đẩy ${active.station_1_on_ms}/${active.station_2_on_ms} ms).`
+      );
+    }
+    return;
+  }
+  if (active && laptop) {
+    box.classList.add("invalid");
+    write(
+      "cfg-sync",
+      `Cấu hình hiện tại trên Pico (L ${numbers.format(active.l_min_mm)}–${numbers.format(active.l_max_mm)}, ` +
+      `M ${numbers.format(active.m_min_mm)}–${numbers.format(active.m_max_mm)}, đẩy ${active.station_1_on_ms}/${active.station_2_on_ms} ms) ` +
+      `khác bản lưu trên laptop.`
+    );
+    return;
+  }
+  write("cfg-sync", "Pico trực tuyến (telemetry chưa có trường cấu hình).");
+}
 
 function readConfigInputs() {
   const lMin = Number($("cfg-l-min").value);
@@ -420,6 +597,8 @@ function readConfigInputs() {
     lMax,
     mMin,
     mMax,
+    s1On: Number($("cfg-s1-on").value),
+    s2On: Number($("cfg-s2-on").value),
     payload: {
       l_min_mm: Math.round(lMin * 10) / 10,
       l_max_mm: Math.round(lMax * 10) / 10,
@@ -434,11 +613,13 @@ function readConfigInputs() {
   };
 }
 
-function configIssue({lMin, lMax, mMin, mMax}) {
+function configIssue({lMin, lMax, mMin, mMax, s1On, s2On}) {
   if (!Number.isFinite(lMin) || !Number.isFinite(lMax) || lMin < 0 || lMin >= lMax || lMax > 300)
     return "Chiều cao L: cận dưới phải nhỏ hơn cận trên và trong khoảng 0–300 mm.";
   if (!Number.isFinite(mMin) || !Number.isFinite(mMax) || mMin <= 5 || mMin >= mMax || mMax > 300)
     return "Chiều cao M: firmware yêu cầu cận dưới lớn hơn 5 mm và nhỏ hơn cận trên.";
+  if (!Number.isFinite(s1On) || s1On < 50 || s1On > 600 || !Number.isFinite(s2On) || s2On < 50 || s2On > 600)
+    return "Thời gian đẩy phải nằm trong khoảng 50–600 ms.";
   return null;
 }
 
@@ -448,6 +629,13 @@ function updateConfigPreview() {
   const {lMin, lMax, mMin, mMax} = values;
   const issue = configIssue(values);
   $("cfg-preview").classList.toggle("invalid", Boolean(issue));
+  $("cfg-save").disabled = configSaving || (!editingStation[1] && !editingStation[2]) || Boolean(issue);
+  if (Number.isFinite(lMin) && Number.isFinite(lMax)) {
+    write("cfg-s1-summary", `L: ${numbers.format(lMin)} – ${numbers.format(lMax)} mm`);
+  }
+  if (Number.isFinite(mMin) && Number.isFinite(mMax)) {
+    write("cfg-s2-summary", `S: 5 – <${numbers.format(mMin)} mm · M: ${numbers.format(mMin)} – ${numbers.format(mMax)} mm`);
+  }
   if (issue) {
     write("cfg-preview", issue);
     return;
@@ -455,51 +643,71 @@ function updateConfigPreview() {
   let boundary = "M đi thẳng.";
   if (mMax < lMin) boundary = "Có khe giữa hai khoảng M và L. Số đo trong khe bị coi là ngoài khoảng.";
   if (mMax > lMin) boundary = "Hai khoảng M và L chồng nhau. Firmware ưu tiên L.";
+  const lockedNote = !editingStation[1] && !editingStation[2]
+    ? " Đang khóa chỉnh sửa — bấm \"Sửa\" ở Trạm 1 hoặc Trạm 2 để thay đổi."
+    : "";
   write("cfg-preview", `Trạm 1 gạt L từ ${numbers.format(lMin)} đến ${numbers.format(lMax)} mm. ` +
-    `Trạm 2 gạt S từ 5 mm đến dưới ${numbers.format(mMin)} mm. ${boundary}`);
+    `Trạm 2 gạt S từ 5 mm đến dưới ${numbers.format(mMin)} mm. ${boundary}${lockedNote}`);
 }
 
 async function loadConfig() {
   try {
     const cfg = await api("/api/config");
-    $("cfg-l-min").value = cfg.l_min_mm;
-    $("cfg-l-max").value = cfg.l_max_mm;
-    $("cfg-m-min").value = cfg.m_min_mm;
-    $("cfg-m-max").value = cfg.m_max_mm;
-    $("cfg-s1-on").value = cfg.station_1_on_ms;
-    $("cfg-s2-on").value = cfg.station_2_on_ms;
     savedConfig = cfg;
-    $("cfg-save").disabled = false;
+    $("cfg-edit-1").disabled = false;
+    $("cfg-edit-2").disabled = false;
+    applyStationInputs(1, cfg);
+    applyStationInputs(2, cfg);
+    setStationEditing(1, false);
+    setStationEditing(2, false);
     write("cfg-feedback", "");
     updateConfigPreview();
+    renderConfigSync();
   } catch (error) {
     write("cfg-feedback", describe(error.message));
   }
 }
 
+for (const station of [1, 2]) {
+  $(`cfg-edit-${station}`).addEventListener("click", () => {
+    const next = !editingStation[station];
+    setStationEditing(station, next);
+    if (next) {
+      write("cfg-feedback", "");
+      $(stationFieldIds[station][0]).focus();
+    }
+  });
+}
+
 $("config-form").addEventListener("input", updateConfigPreview);
 $("config-form").addEventListener("submit", async event => {
   event.preventDefault();
+  if (!editingStation[1] && !editingStation[2]) return;
   const values = readConfigInputs();
   const issue = configIssue(values);
   if (issue) {
     write("cfg-feedback", issue);
     return;
   }
+  configSaving = true;
   $("cfg-save").disabled = true;
   write("cfg-feedback", "Đang lưu cấu hình…");
   try {
     const res = await api("/api/config", values.payload);
     savedConfig = res.config;
+    setStationEditing(1, false);
+    setStationEditing(2, false);
     write(
       "cfg-feedback",
-      res.published ? "Đã lưu trên laptop và gửi MQTT. Kiểm tra [CFG] OK trên Pico để xác nhận."
+      res.published ? "Đã lưu trên laptop và gửi MQTT xuống Pico. Đang chờ xác nhận."
         : "Đã lưu trên laptop. Broker chưa nhận cấu hình."
     );
+    await refreshStatus();
   } catch (error) {
     write("cfg-feedback", describe(error.message));
   } finally {
-    $("cfg-save").disabled = false;
+    configSaving = false;
+    updateConfigPreview();
   }
 });
 

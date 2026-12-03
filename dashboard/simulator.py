@@ -10,7 +10,7 @@ from uuid import uuid4
 import paho.mqtt.client as mqtt
 from pydantic import ValidationError
 
-from protocol import Ack, Availability, Command, Event, TRAYS, topic_prefix
+from protocol import Ack, Availability, Command, ConfigAck, Event, StationConfig, TRAYS, topic_prefix
 
 SCENARIOS = ("normal", "sss", "mmm", "lll", "missing-tray", "home-fault",
              "heartbeat-loss", "slow-ack", "lost-ack", "maintenance", "noisy-calibration")
@@ -43,6 +43,23 @@ class SimulatedSorter:
         self.operation = None
         self.results = {}
         self.outbox = []
+        self.belt_speed = None
+        self.belt_last_speed = None
+        self.belt_calibrated = False
+        self.belt_source = "stopped"
+        self.belt_samples = 0
+        self.belt_effective_lm = 95.0
+        self.config = {
+            "l_min_mm": 28.0,
+            "l_max_mm": 100.0,
+            "m_min_mm": 18.0,
+            "m_max_mm": 28.0,
+            "station_1_on_ms": 300,
+            "station_1_delay_ms": 0,
+            "station_2_on_ms": 300,
+            "station_2_delay_ms": 0,
+            "min_off_ms": 120,
+        }
 
     def uptime(self, now):
         return max(0, int((now - self.started) * 1000))
@@ -146,6 +163,16 @@ class SimulatedSorter:
             "seq": self.seq, "uptime_ms": self.uptime(now), "control_epoch": self.epoch,
             "mode": self.mode, "estop": self.estop, "faults": self.faults[:],
             "trays": self.counts.copy(),
+            "belt": {
+                "speed_mm_s": 0.0 if self.mode != "sorting" else self.belt_speed,
+                "last_mm_s": self.belt_last_speed,
+                "calibrated": self.belt_calibrated,
+                "source": "stopped" if self.mode != "sorting" else self.belt_source,
+                "distance_mm": 290.0,
+                "effective_lm_mm": self.belt_effective_lm,
+                "sample_count": self.belt_samples,
+            },
+            "config": dict(self.config),
             "permissions": {
                 "ENABLE_SORTING": permission("ENABLE_SORTING"),
                 "PAUSE_SORTING": permission("PAUSE_SORTING"),
@@ -175,6 +202,41 @@ class SimulatedSorter:
                 self.home[command.station - 1] = True
             self.answer(command, reason, now)
 
+    def apply_config(self, payload, now=None):
+        now = time.monotonic() if now is None else now
+        try:
+            parsed = payload if isinstance(payload, StationConfig) else (
+                StationConfig.model_validate(payload) if isinstance(payload, dict)
+                else StationConfig.model_validate_json(payload)
+            )
+        except ValidationError:
+            if self.link_id:
+                self.outbox.append(("config/ack", ConfigAck(schema_version=1, ok=False, reason="BAD_CONFIG").model_dump_json(), now))
+            return False
+        cfg = parsed.model_dump()
+        if not (
+            0.0 <= cfg["l_min_mm"] < cfg["l_max_mm"] <= 300.0
+            and 5.0 < cfg["m_min_mm"] < cfg["m_max_mm"] <= 300.0
+            and 50 <= cfg["station_1_on_ms"] <= 600
+            and cfg["station_1_delay_ms"] == 0
+            and 50 <= cfg["station_2_on_ms"] <= 600
+            and cfg["station_2_delay_ms"] == 0
+            and 40 <= cfg["min_off_ms"] <= 500
+        ):
+            if self.link_id:
+                self.outbox.append(("config/ack", ConfigAck(schema_version=1, ok=False, reason="BAD_CONFIG").model_dump_json(), now))
+            return False
+        if self.mode != "idle":
+            if self.link_id:
+                current = StationConfig.model_validate(self.config)
+                self.outbox.append(("config/ack", ConfigAck(schema_version=1, ok=False, reason="NOT_IDLE", config=current).model_dump_json(), now))
+            return False
+        self.config = cfg
+        self.dirty = True
+        if self.link_id:
+            self.outbox.append(("config/ack", ConfigAck(schema_version=1, ok=True, reason="OK", config=parsed).model_dump_json(), now))
+        return True
+
     def command(self, command, now):
         if command.link_id != self.link_id:
             return
@@ -198,11 +260,15 @@ class SimulatedSorter:
 
         if command.action == "ENABLE_SORTING":
             self.change_mode("sorting")
+            self.belt_source = "waiting"
+            self.belt_speed = None
             self.next_product = now + 0.2
             self.answer(command, now=now)
         elif command.action == "PAUSE_SORTING":
             self.armed = False
             self.change_mode("idle")
+            self.belt_source = "stopped"
+            self.belt_speed = 0.0
             self.cancel("PAUSED", now)
             self.answer(command, now=now)
         else:
@@ -224,6 +290,16 @@ class SimulatedSorter:
                 self.counts[tray] += 1
             if tray != "M":
                 self.pushes[int(tray == "S")] += 1
+            if tray == "L":
+                self.belt_speed = 73.2
+                self.belt_source = "tof_lm393"
+            else:
+                self.belt_speed = 72.5
+                self.belt_source = "tof_pair"
+                self.belt_calibrated = True
+                self.belt_effective_lm = 94.8
+            self.belt_last_speed = self.belt_speed
+            self.belt_samples += 1
 
         if self.operation and now >= self.operation[1]:
             command, _ = self.operation
@@ -313,7 +389,7 @@ def run(scenario, host, port, keys):
             if reason.is_failure:
                 client.disconnect()
             else:
-                client.subscribe([(prefix + "/command", 1), (prefix + "/wifi/request", 1)])
+                client.subscribe([(prefix + "/command", 1), (prefix + "/wifi/request", 1), (prefix + "/config/set", 1)])
 
         def on_subscribe(client, userdata, mid, reasons, properties):
             if any(reason.is_failure for reason in reasons):
@@ -323,6 +399,9 @@ def run(scenario, host, port, keys):
             client.publish(prefix + "/availability", availability("online"), qos=1, retain=True)
 
         def on_message(client, userdata, message):
+            if message.topic == prefix + "/config/set" and len(message.payload) <= 2048:
+                sim.apply_config(message.payload, time.monotonic())
+                return
             if message.topic == prefix + "/wifi/request" and not message.retain and len(message.payload) <= 1024:
                 client.publish(prefix + "/wifi/result", simulated_wifi(message.payload), qos=1)
                 return

@@ -4,7 +4,7 @@
 #include "vl53l1x.h"
 #include "pico/stdlib.h"
 
-static const uint32_t I2C_TIMEOUT_US = 15000;
+static const uint32_t I2C_TIMEOUT_US = 3000; // 50 kHz -> ~0.72 ms/byte-read; keep short so EMI never stalls Core 0 for 30ms.
 
 // Bang khoi tao 91 byte chuan ST cho VL53L4CD (bat dau tu thanh ghi 0x002D)
 static const uint8_t VL53L4CD_INIT_SEQ[91] = {
@@ -154,7 +154,10 @@ void VL53L1X::writeMulti(uint16_t reg, const uint8_t *src, uint16_t count) {
     buf[0] = (uint8_t)(reg >> 8);
     buf[1] = (uint8_t)(reg & 0xFF);
     for (uint16_t i = 0; i < count; i++) buf[2 + i] = src[i];
-    int result = i2c_write_timeout_us(i2c, address, buf, count + 2, false, I2C_TIMEOUT_US * 2);
+    // At 50 kHz I2C, 93-byte init write needs ~16.7 ms; scale timeout by byte count (~350 us/byte, min 25 ms).
+    const uint32_t min_write_us = static_cast<uint32_t>(count + 2u) * 350u;
+    const uint32_t timeout_us = (min_write_us > 25000u) ? min_write_us : 25000u;
+    int result = i2c_write_timeout_us(i2c, address, buf, count + 2, false, timeout_us);
     checkTransfer(result, count + 2, reg, "WRITE");
 }
 
@@ -189,12 +192,20 @@ void VL53L1X::clearInterrupt() {
 }
 
 uint8_t VL53L1X::interruptPolarity() {
-    uint8_t int_pol = (readReg(0x0030) & 0x10) >> 4;
-    return int_pol ? 0 : 1;
+    uint8_t val = 0x11;
+    if (readRegister(0x0030, &val, 1)) {
+        cached_int_pol = ((val & 0x10) >> 4) ? 0 : 1;
+    }
+    return cached_int_pol;
 }
 
 bool VL53L1X::dataReady() {
-    return (readReg(0x0031) & 0x01) == interruptPolarity();
+    uint8_t gpio_status = 0;
+    i2c_error = false;
+    if (!readRegister(0x0031, &gpio_status, 1)) {
+        return false; // Never treat I2C failure (0xFF) as valid dataReady.
+    }
+    return (gpio_status & 0x01) == cached_int_pol;
 }
 
 bool VL53L1X::init(bool io_2v8) {
@@ -222,11 +233,19 @@ bool VL53L1X::init(bool io_2v8) {
 
     // 3. Cho chip boot xong (FIRMWARE_SYSTEM_STATUS 0x00E5 == 0x03)
     bool booted = false;
-    for (int i = 0; i < 500; i++) {
-        init_diagnostic.boot_status = readReg(0x00E5);
-        if (init_diagnostic.boot_status == 0x03) {
-            booted = true;
-            break;
+    int bad_boot_reads = 0;
+    for (int i = 0; i < 300; i++) {
+        uint8_t boot_status = 0;
+        i2c_error = false;
+        if (!readRegister(0x00E5, &boot_status, 1)) {
+            if (++bad_boot_reads >= 5) return false;
+        } else {
+            bad_boot_reads = 0;
+            init_diagnostic.boot_status = boot_status;
+            if (boot_status == 0x03) {
+                booted = true;
+                break;
+            }
         }
         sleep_ms(1);
     }
@@ -236,17 +255,28 @@ bool VL53L1X::init(bool io_2v8) {
     init_diagnostic.i2c_register = 0;
     init_diagnostic.i2c_result = 0;
 
-    // 4. Nap bang 91 byte cau hinh vao 0x002D
+    // 4. Nap bang 91 byte cau hinh vao 0x002D (neu I2C loi thi dung ngay, tranh treo Core 0 3s)
     if (!i2c_error) init_diagnostic.stage = "FIRST_MEASUREMENT";
     writeMulti(0x002D, VL53L4CD_INIT_SEQ, 91);
+    if (i2c_error) return false;
+    cached_int_pol = 0; // VL53L4CD_INIT_SEQ[3] = 0x11 -> active low interrupt.
+    interruptPolarity();
+    if (i2c_error) return false;
 
     // 5. Chay VHV calibration (start_vhv)
     writeReg(0x0087, 0x40); // Start ranging autonomous
+    if (i2c_error) return false;
     bool ready = false;
-    for (int i = 0; i < 1000; i++) {
+    int bad_ready_reads = 0;
+    for (int i = 0; i < 250; i++) {
         if (dataReady()) {
             ready = true;
             break;
+        }
+        if (i2c_error) {
+            if (++bad_ready_reads >= 4) return false;
+        } else {
+            bad_ready_reads = 0;
         }
         sleep_ms(1);
     }
@@ -312,11 +342,13 @@ void VL53L1X::startContinuous(uint32_t period_ms) {
     writeReg(0x0087, 0x21);
 
     // Cho mau dau tien san sang va xoa ngat
-    for (int i = 0; i < 500; i++) {
+    int bad_reads = 0;
+    for (int i = 0; i < 120; i++) {
         if (dataReady()) {
             clearInterrupt();
             break;
         }
+        if (i2c_error && ++bad_reads >= 4) break;
         sleep_ms(1);
     }
 }
@@ -327,16 +359,23 @@ void VL53L1X::stopContinuous() {
 
 uint16_t VL53L1X::read(bool blocking) {
     if (blocking) {
-        for (int i = 0; i < 500; i++) {
+        int bad_reads = 0;
+        for (int i = 0; i < 120; i++) {
             if (dataReady()) break;
+            if (i2c_error && ++bad_reads >= 4) break;
             sleep_ms(1);
         }
     }
 
+    i2c_error = false;
     uint8_t raw_status = readReg(0x0089) & 0x1F;
-    uint8_t status = (raw_status < 24) ? STATUS_RTN[raw_status] : 255;
-
     uint16_t dist_mm = readReg16Bit(0x0096);
+    if (i2c_error) {
+        ranging_data.range_status = 255;
+        ranging_data.range_mm = 0;
+        return 0;
+    }
+    uint8_t status = (raw_status < 24) ? STATUS_RTN[raw_status] : 255;
     clearInterrupt();
 
     ranging_data.range_status = status;

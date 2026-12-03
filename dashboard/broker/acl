@@ -13,6 +13,8 @@ topic read pegatron/v1/pico-01/ack
 topic write pegatron/v1/pico-01/command
 topic write pegatron/v1/pico-01/wifi/request
 topic read pegatron/v1/pico-01/wifi/result
+topic write pegatron/v1/pico-01/config/set
+topic read pegatron/v1/pico-01/config/ack
 
 user simulator
 topic write pegatron/v1/sorter-sim/availability
@@ -31,4 +33,6 @@ topic write pegatron/v1/pico-01/ack
 topic read pegatron/v1/pico-01/command
 topic read pegatron/v1/pico-01/wifi/request
 topic write pegatron/v1/pico-01/wifi/result
+topic read pegatron/v1/pico-01/config/set
+topic write pegatron/v1/pico-01/config/ack
 

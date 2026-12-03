@@ -71,6 +71,7 @@ typedef struct {
     uint32_t push_count;
     bool reference_known;
     int16_t reference_mm;
+    uint32_t calib_seq;
 } pegatron_station;
 
 typedef struct {

@@ -12,6 +12,7 @@ const reasons = {
   STOP_ACTIVE: "Nút STOP đang nhấn hoặc mạch STOP bị hở.",
   RELAY_UNCONFIGURED: "Chưa xác nhận mức kích relay; không thể chạy.",
   FAULT_LOCKED: "Xử lý và xóa lỗi tại máy.",
+  FAULT_ACTIVE: "Hệ thống đang có lỗi; xử lý và xóa lỗi tại máy.",
   LOCAL_ARM_REQUIRED: "Cần cấp quyền điều khiển tại máy.",
   IDLE_AND_HOME_REQUIRED: "Cần tạm dừng và xác nhận cả hai cánh ở HOME.",
   MAINTENANCE_REQUIRED: "Cần chuyển sang bảo trì tại máy.",

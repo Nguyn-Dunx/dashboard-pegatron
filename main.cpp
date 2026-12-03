@@ -191,6 +191,12 @@ struct Station
     uint16_t raw_mm = 0;      // chan doan: mau ToF tho cuoi cung
     uint8_t raw_status = 255; // chan doan: range_status cuoi cung
     uint32_t bad_samples = 0; // chan doan: so mau khong hop le
+    uint32_t calib_seq = 0;
+    bool web_calib_active = false;
+    uint32_t web_calib_start_ms = 0;
+    std::size_t web_calib_count = 0;
+    double web_calib_samples[30]{};
+    pegatron_command web_calib_cmd{};
 #endif
 };
 
@@ -599,21 +605,55 @@ static void stationRelease(Station &s, uint32_t now)
 
 #if USE_SORTER_ENGINE
 static const char *fsmStateName(sorter_core::SystemState st);
+static void answerCommand(const pegatron_command &command, const char *reason);
+static void saveStationConfigToFlash();
 
 static inline bool estopTriggered() { return control_panel::estopTriggered(); }
 static inline bool stopOpen() { return control_panel::stopOpen(); }
 static inline void relayUpdate() { control_panel::syncRelay(system_fsm, anyManualTestActive()); }
 static inline const char *controlBlockReason() { return control_panel::blockReason(system_fsm); }
 
+static void syncStationRawBounds(Station &s)
+{
+    const double h0 = s.detector_cfg.h0_mm;
+    if (s.detector_cfg.station == 1)
+    {
+        s.min_mm = h0 > s.detector_cfg.l_max_mm ? static_cast<uint16_t>(h0 - s.detector_cfg.l_max_mm) : 0;
+        s.max_mm = h0 > s.detector_cfg.l_min_mm ? static_cast<uint16_t>(h0 - s.detector_cfg.l_min_mm) : 0;
+    }
+    else
+    {
+        s.min_mm = h0 > s.detector_cfg.m_min_mm ? static_cast<uint16_t>(h0 - s.detector_cfg.m_min_mm) : 0;
+        s.max_mm = h0 > s.detector_cfg.s_min_mm ? static_cast<uint16_t>(h0 - s.detector_cfg.s_min_mm) : 0;
+    }
+}
+
+static void abortWebCalib(Station &s, const char *reason)
+{
+    if (!s.web_calib_active)
+        return;
+    s.web_calib_active = false;
+    s.web_calib_count = 0;
+    printf("[%s] WEB CALIB HUY: %s\n", s.name, reason ? reason : "UNKNOWN");
+    answerCommand(s.web_calib_cmd, reason);
+}
+
 static void pollControls()
 {
     control_panel::update(system_fsm, sorting_enabled, [](uint32_t now)
                           {
+        const char *stop_reason = controlBlockReason() ? controlBlockReason() : "STOP_ACTIVE";
         for (Station &s : stations) {
             stationRelease(s, now);
+            abortWebCalib(s, stop_reason);
             s.detector.reset();
             s.state = ST_IDLE;
         } }, anyManualTestActive());
+    if (system_fsm.state() != sorter_core::SystemState::Idle)
+    {
+        for (Station &s : stations)
+            abortWebCalib(s, "LOCAL_OVERRIDE");
+    }
 }
 #endif
 
@@ -849,6 +889,59 @@ static const char *sizeName(sorter_core::Size sz)
     }
 }
 
+static bool stepWebCalib(Station &s, uint32_t now)
+{
+    if (!s.web_calib_active)
+        return false;
+    if (system_fsm.state() != sorter_core::SystemState::Idle)
+    {
+        abortWebCalib(s, "LOCAL_OVERRIDE");
+        return true;
+    }
+    if (tofRead(s) && s.has_valid_target && s.web_calib_count < 30)
+    {
+        s.web_calib_samples[s.web_calib_count++] = static_cast<double>(s.distance_mm);
+    }
+    if (s.web_calib_count < 30 && static_cast<uint32_t>(now - s.web_calib_start_ms) < 1800u)
+        return true;
+
+    if (s.web_calib_count < 15)
+    {
+        printf("[%s] WEB CALIB TU CHOI: thieu mau (%u/30)\n", s.name, (unsigned)s.web_calib_count);
+        abortWebCalib(s, "TOO_FEW_SAMPLES");
+        return true;
+    }
+
+    const auto res = sorter_core::compute_c1_baseline(s.web_calib_samples, s.web_calib_count, 3.0);
+    if (!sorter_core::is_finite(res.h0_mm) || res.h0_mm < 75.0 || res.h0_mm > 120.0)
+    {
+        printf("[%s] WEB CALIB TU CHOI: H0=%.1fmm ngoai [75,120]mm (co vat che ToF?)\n",
+               s.name, res.h0_mm);
+        abortWebCalib(s, "REFERENCE_OUT_OF_RANGE");
+        return true;
+    }
+    if (!res.ok)
+    {
+        printf("[%s] WEB CALIB TU CHOI: mat bang chua on dinh (H0=%.1fmm, sigma=%.2fmm > 3.0mm)\n",
+               s.name, res.h0_mm, res.sigma_mm);
+        abortWebCalib(s, "UNSTABLE_SURFACE");
+        return true;
+    }
+
+    s.detector_cfg.h0_mm = res.h0_mm;
+    s.detector.set_config(s.detector_cfg);
+    s.detector.reset();
+    syncStationRawBounds(s);
+    ++s.calib_seq;
+    s.web_calib_active = false;
+    s.web_calib_count = 0;
+    printf("[%s] WEB CALIB THANH CONG (%u mau): H0=%.1fmm, sigma0=%.2fmm\n",
+           s.name, (unsigned)res.valid_count, res.h0_mm, res.sigma_mm);
+    saveStationConfigToFlash();
+    answerCommand(s.web_calib_cmd, nullptr);
+    return true;
+}
+
 static void stationUpdate(Station &s)
 {
     const uint32_t now = millis();
@@ -856,6 +949,7 @@ static void stationUpdate(Station &s)
     // 1. Kiem tra ket noi cam bien
     if (!s.sensor_ok)
     {
+        abortWebCalib(s, "TOF_UNAVAILABLE");
         if (s.detector.state() == sorter_core::ItemDetector::State::Collecting)
         {
             const auto rescued = s.detector.finish_early();
@@ -890,6 +984,9 @@ static void stationUpdate(Station &s)
             tofInit(s);
         return;
     }
+
+    if (stepWebCalib(s, now))
+        return;
 
     // 2. Do chieu cao ToF; chi xep hang doi khi phep do hop le (khong xep nhieu 1 mau)
     if (tofRead(s))
@@ -1214,7 +1311,7 @@ alignas(32) static uint32_t network_stack[2560];
 static const char *denyReason(pegatron_action action, unsigned station)
 {
 #if USE_SORTER_ENGINE
-    if (action == PEGATRON_ENABLE || action == PEGATRON_TEST)
+    if (action == PEGATRON_ENABLE || action == PEGATRON_TEST || action == PEGATRON_CALIBRATE)
     {
         if (const char *reason = controlBlockReason())
             return reason;
@@ -1228,6 +1325,8 @@ static const char *denyReason(pegatron_action action, unsigned station)
         {
             return "ESTOP_ACTIVE";
         }
+        if (stations[0].web_calib_active || stations[1].web_calib_active)
+            return "STATION_BUSY";
         return nullptr;
     case PEGATRON_PAUSE:
         return system_fsm.state() == sorter_core::SystemState::Running ? nullptr : "ALREADY_PAUSED";
@@ -1244,7 +1343,22 @@ static const char *denyReason(pegatron_action action, unsigned station)
             return "FAULT_ACTIVE";
         if (!s.sensor_ok)
             return "TOF_UNAVAILABLE";
-        return (!s.manual_test_pending && s.state == ST_IDLE) ? nullptr : "STATION_BUSY";
+        return (!s.manual_test_pending && s.state == ST_IDLE && !s.web_calib_active) ? nullptr : "STATION_BUSY";
+    }
+    case PEGATRON_CALIBRATE:
+    {
+        if (station != 1 && station != 2)
+            return "BAD_STATION";
+        const Station &s = stations[station - 1];
+        if (system_fsm.state() == sorter_core::SystemState::Running)
+            return "SORTING_ACTIVE";
+        if (system_fsm.estop_active() || system_fsm.state() == sorter_core::SystemState::Estop)
+            return "ESTOP_ACTIVE";
+        if (system_fsm.state() == sorter_core::SystemState::Fault)
+            return "FAULT_ACTIVE";
+        if (!s.sensor_ok)
+            return "TOF_UNAVAILABLE";
+        return (!s.manual_test_pending && s.state == ST_IDLE && !s.web_calib_active) ? nullptr : "STATION_BUSY";
     }
     default:
         return "NOT_SUPPORTED";
@@ -1287,6 +1401,7 @@ static void runCommands()
     while (queue_try_remove(&command_queue, &command))
     {
         const char *reason = denyReason(command.action, command.station);
+        bool answer_now = true;
         if (!reason)
         {
             const uint32_t now = millis();
@@ -1307,10 +1422,22 @@ static void runCommands()
                 for (Station &s : stations)
                 { // Release at once, drop pending delayed pushes.
                     stationRelease(s, now);
+                    abortWebCalib(s, "PAUSED");
                     s.detector.reset();
                     s.state = ST_IDLE;
                 }
                 relayUpdate();
+            }
+            else if (command.action == PEGATRON_CALIBRATE)
+            {
+                Station &s = stations[command.station - 1];
+                s.web_calib_active = true;
+                s.web_calib_start_ms = now;
+                s.web_calib_count = 0;
+                s.web_calib_cmd = command;
+                s.detector.reset();
+                answer_now = false;
+                printf("[%s] WEB CALIB: bat dau thu 30 mau mat bang trong...\n", s.name);
             }
             else
             { // PEGATRON_TEST: one normal pulse; the state machine ends it.
@@ -1344,7 +1471,8 @@ static void runCommands()
             }
 #endif
         }
-        answerCommand(command, reason);
+        if (answer_now)
+            answerCommand(command, reason);
     }
 }
 
@@ -1366,7 +1494,8 @@ static pegatron_snapshot makeSnapshot()
     snapshot.deny[1] = denyReason(PEGATRON_PAUSE, 0);
     snapshot.deny[2] = denyReason(PEGATRON_TEST, 1);
     snapshot.deny[3] = denyReason(PEGATRON_TEST, 2);
-    snapshot.deny[4] = snapshot.deny[5] = denyReason(PEGATRON_CALIBRATE, 0);
+    snapshot.deny[4] = denyReason(PEGATRON_CALIBRATE, 1);
+    snapshot.deny[5] = denyReason(PEGATRON_CALIBRATE, 2);
     for (unsigned i = 0; i < 2; ++i)
     {
         const Station &source = stations[i];
@@ -1385,6 +1514,9 @@ static pegatron_snapshot makeSnapshot()
         target.push_count = source.push_count;
         target.reference_known = ref > 0;
         target.reference_mm = ref;
+#if USE_SORTER_ENGINE
+        target.calib_seq = source.calib_seq;
+#endif
         target.height_known = valid && target.reference_known && height >= -2000 && height <= 2000;
         target.height_mm = target.height_known ? height : 0;
         snapshot.tof_unavailable[i] = !source.sensor_ok;
@@ -1444,6 +1576,10 @@ static void networkWorker()
             changed |= !have_snapshot || next.mode != snapshot.mode || next.estop != snapshot.estop ||
                        next.tof_unavailable[0] != snapshot.tof_unavailable[0] ||
                        next.tof_unavailable[1] != snapshot.tof_unavailable[1] ||
+                       next.station[0].reference_mm != snapshot.station[0].reference_mm ||
+                       next.station[1].reference_mm != snapshot.station[1].reference_mm ||
+                       next.station[0].calib_seq != snapshot.station[0].calib_seq ||
+                       next.station[1].calib_seq != snapshot.station[1].calib_seq ||
                        next.belt.sample_count != snapshot.belt.sample_count ||
                        next.belt.source != snapshot.belt.source ||
                        memcmp(&next.config, &snapshot.config, sizeof next.config) != 0;
@@ -1486,7 +1622,7 @@ static const char *fsmStateName(sorter_core::SystemState st)
     return "?";
 }
 
-static void runCalibC1()
+static void runCalibC1(bool interactive = false)
 {
     const bool was_running = (system_fsm.state() == sorter_core::SystemState::Running);
     if (was_running)
@@ -1499,6 +1635,7 @@ static void runCalibC1()
     for (Station &s : stations)
     {
         s.manual_test_active = false;
+        abortWebCalib(s, "LOCAL_OVERRIDE");
         stationRelease(s, t_now);
     }
 
@@ -1542,7 +1679,13 @@ static void runCalibC1()
                res.ok ? "DAT" : "NHIEU (>1mm)");
         s.detector_cfg.h0_mm = res.h0_mm;
         s.detector.set_config(s.detector_cfg);
+        s.detector.reset();
+        syncStationRawBounds(s);
+        if (interactive)
+            ++s.calib_seq;
     }
+    if (interactive)
+        saveStationConfigToFlash();
 
     if (was_running && !controlBlockReason())
     {
@@ -1552,10 +1695,10 @@ static void runCalibC1()
 }
 
 #define CFG_FLASH_MAGIC 0x50474331u
-#define CFG_FLASH_VERSION 1u
+#define CFG_FLASH_VERSION 2u
 #define CFG_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 2u * FLASH_SECTOR_SIZE)
 
-struct StationConfigBlob
+struct StationConfigBlobV1
 {
     uint32_t magic;
     uint16_t version;
@@ -1569,13 +1712,30 @@ struct StationConfigBlob
     uint16_t reserved;
     uint32_t checksum;
 };
+
+struct StationConfigBlob
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t l_min_x10;
+    uint16_t l_max_x10;
+    uint16_t m_min_x10;
+    uint16_t m_max_x10;
+    uint16_t s1_on_ms;
+    uint16_t s2_on_ms;
+    uint16_t min_off_ms;
+    uint16_t h0_1_x10;
+    uint16_t h0_2_x10;
+    uint32_t checksum;
+};
 static_assert(sizeof(StationConfigBlob) <= FLASH_PAGE_SIZE, "StationConfigBlob must fit in one flash page");
 
-static uint32_t stationConfigChecksum(const StationConfigBlob &b)
+template <typename Blob>
+static uint32_t stationConfigChecksum(const Blob &b)
 {
     const uint8_t *p = reinterpret_cast<const uint8_t *>(&b);
     uint32_t h = 2166136261u;
-    for (size_t i = 0; i < offsetof(StationConfigBlob, checksum); ++i)
+    for (size_t i = 0; i < offsetof(Blob, checksum); ++i)
     {
         h ^= p[i];
         h *= 16777619u;
@@ -1628,6 +1788,8 @@ static void saveStationConfigToFlash()
     blob.s1_on_ms = cur.s1_on_ms;
     blob.s2_on_ms = cur.s2_on_ms;
     blob.min_off_ms = cur.min_off_ms;
+    blob.h0_1_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.h0_mm));
+    blob.h0_2_x10 = static_cast<uint16_t>(toTenths(stations[1].detector_cfg.h0_mm));
     blob.checksum = stationConfigChecksum(blob);
 
     uint8_t page[FLASH_PAGE_SIZE];
@@ -1657,6 +1819,7 @@ static bool applyStationConfig(double l_min, double l_max, double m_min, double 
                                bool persist_flash = false)
 {
     if (system_fsm.state() != sorter_core::SystemState::Idle ||
+        stations[0].web_calib_active || stations[1].web_calib_active ||
         !sorter_core::is_finite(l_min) || !sorter_core::is_finite(l_max) ||
         !sorter_core::is_finite(m_min) || !sorter_core::is_finite(m_max) ||
         l_min < 0.0 || l_min >= l_max || l_max > 300.0 ||
@@ -1688,16 +1851,7 @@ static bool applyStationConfig(double l_min, double l_max, double m_min, double 
         s.detector.set_config(s.detector_cfg);
         s.actuator.set_config(sorter_core::SolenoidConfig{
             s.on_time_ms, SOLENOID_MAX_ON_MS, 60000, SOLENOID_RATED_DUTY, 0.80, min_off});
-        if (i == 0)
-        {
-            s.min_mm = s.detector_cfg.h0_mm > l_max ? static_cast<uint16_t>(s.detector_cfg.h0_mm - l_max) : 0;
-            s.max_mm = s.detector_cfg.h0_mm > l_min ? static_cast<uint16_t>(s.detector_cfg.h0_mm - l_min) : 0;
-        }
-        else
-        {
-            s.min_mm = s.detector_cfg.h0_mm > m_min ? static_cast<uint16_t>(s.detector_cfg.h0_mm - m_min) : 0;
-            s.max_mm = s.detector_cfg.h0_mm > s.detector_cfg.s_min_mm ? static_cast<uint16_t>(s.detector_cfg.h0_mm - s.detector_cfg.s_min_mm) : 0;
-        }
+        syncStationRawBounds(s);
     }
     printf("[CFG] OK L=[%.1f,%.1f] M=[%.1f,%.1f] S1=(on=%lu,td=%lu) S2=(on=%lu,td=%lu) OFF=%lu\n",
            l_min, l_max, m_min, m_max,
@@ -1712,16 +1866,35 @@ static void loadStationConfigFromFlash()
 {
     StationConfigBlob blob{};
     memcpy(&blob, reinterpret_cast<const void *>(XIP_BASE + CFG_FLASH_OFFSET), sizeof blob);
-    if (blob.magic != CFG_FLASH_MAGIC || blob.version != CFG_FLASH_VERSION ||
-        blob.checksum != stationConfigChecksum(blob))
+    if (blob.magic == CFG_FLASH_MAGIC && blob.version == CFG_FLASH_VERSION &&
+        blob.checksum == stationConfigChecksum(blob))
+    {
+        if (PEGATRON_REFERENCE_1_MM <= 0 && blob.h0_1_x10 >= 750 && blob.h0_1_x10 <= 1200)
+            stations[0].detector_cfg.h0_mm = blob.h0_1_x10 / 10.0;
+        if (PEGATRON_REFERENCE_2_MM <= 0 && blob.h0_2_x10 >= 750 && blob.h0_2_x10 <= 1200)
+            stations[1].detector_cfg.h0_mm = blob.h0_2_x10 / 10.0;
+        if (applyStationConfig(blob.l_min_x10 / 10.0, blob.l_max_x10 / 10.0,
+                               blob.m_min_x10 / 10.0, blob.m_max_x10 / 10.0,
+                               blob.s1_on_ms, 0, blob.s2_on_ms, 0, blob.min_off_ms, false))
+        {
+            printf("[CFG] Da nap cau hinh & H0=(%.1f, %.1f) luu san tu Flash.\n",
+                   stations[0].detector_cfg.h0_mm, stations[1].detector_cfg.h0_mm);
+        }
+        return;
+    }
+
+    StationConfigBlobV1 v1{};
+    memcpy(&v1, reinterpret_cast<const void *>(XIP_BASE + CFG_FLASH_OFFSET), sizeof v1);
+    if (v1.magic != CFG_FLASH_MAGIC || v1.version != 1u ||
+        v1.checksum != stationConfigChecksum(v1))
     {
         return;
     }
-    if (applyStationConfig(blob.l_min_x10 / 10.0, blob.l_max_x10 / 10.0,
-                           blob.m_min_x10 / 10.0, blob.m_max_x10 / 10.0,
-                           blob.s1_on_ms, 0, blob.s2_on_ms, 0, blob.min_off_ms, false))
+    if (applyStationConfig(v1.l_min_x10 / 10.0, v1.l_max_x10 / 10.0,
+                           v1.m_min_x10 / 10.0, v1.m_max_x10 / 10.0,
+                           v1.s1_on_ms, 0, v1.s2_on_ms, 0, v1.min_off_ms, false))
     {
-        printf("[CFG] Da nap cau hinh luu san tu Flash.\n");
+        printf("[CFG] Da nap cau hinh luu san tu Flash (v1).\n");
     }
 }
 
@@ -1756,6 +1929,7 @@ static void runConfigs()
             const char *reason = st == sorter_core::SystemState::Running ? "SORTING_ACTIVE"
                                : st == sorter_core::SystemState::Estop   ? "ESTOP_ACTIVE"
                                : st == sorter_core::SystemState::Fault   ? "FAULT_ACTIVE"
+                               : (stations[0].web_calib_active || stations[1].web_calib_active) ? "BUSY"
                                                                          : "BAD_CONFIG";
             snprintf(ack.reason, sizeof ack.reason, "%s", reason);
             printf("[CFG] TU CHOI qua MQTT: %s\n", reason);
@@ -1825,7 +1999,7 @@ static void handleSerialCommands()
     }
     if (ch == 'c' || ch == 'C')
     {
-        runCalibC1();
+        runCalibC1(true);
     }
     else if (ch == 'p' || ch == 'P')
     {
@@ -1994,13 +2168,13 @@ int main()
 #if USE_SORTER_ENGINE
     system_fsm.init_ok();
     sorting_enabled = (system_fsm.state() == sorter_core::SystemState::Running);
-    // No fixed reference -> measure H0 on the EMPTY belt at boot (82 mm default is rarely right).
+    loadStationConfigFromFlash();
+    // No fixed reference -> measure H0 on the EMPTY belt at boot (Flash value acts as fallback).
     if (PEGATRON_REFERENCE_1_MM <= 0 || PEGATRON_REFERENCE_2_MM <= 0)
     {
         printf("[BOOT] De BANG TAI TRONG: tu do H0...\n");
-        runCalibC1();
+        runCalibC1(false);
     }
-    loadStationConfigFromFlash();
 #if AUTO_START_ON_BOOT
     {
         const bool estop = estopTriggered();

@@ -34,6 +34,7 @@ static unsigned sub_stage;
 static unsigned recent_next;
 static uint64_t now_ms;
 static unsigned reported_mode = sizeof modes / sizeof modes[0];
+static uint32_t reported_calib[2];
 
 static const char *flag(pegatron_flag value) {
     return value == PEGATRON_TRUE ? "true" : value == PEGATRON_FALSE ? "false" : "null";
@@ -162,6 +163,18 @@ static bool publish_event(const char *kind, const char *message, const char *sta
     return true;
 }
 
+static bool publish_calibrated_event(unsigned station_num, int16_t reference_mm) {
+    char payload[256];
+    const int length = snprintf(payload, sizeof payload,
+        "{\"schema_version\":1,\"boot_id\":\"%s\",\"event_id\":\"%" PRIu64 "\","
+        "\"kind\":\"calibrated\",\"message\":\"CALIBRATED\",\"station\":%u,\"reference_mm\":%d}",
+        boot_id, event_seq, station_num, (int)reference_mm);
+    if (length < 0 || (size_t)length >= sizeof payload ||
+        mqtt_publish(client, event_topic, payload, (u16_t)length, 1, 0, NULL, NULL) != ERR_OK) return false;
+    ++event_seq;
+    return true;
+}
+
 static void publish_changes(const pegatron_snapshot *snapshot) {
     for (unsigned i = 0; i < sizeof fault_codes / sizeof fault_codes[0]; ++i) {
         const bool active = fault_active(snapshot, i);
@@ -174,6 +187,11 @@ static void publish_changes(const pegatron_snapshot *snapshot) {
     if (mode < sizeof modes / sizeof modes[0] && mode != reported_mode &&
         publish_event("mode_changed", modes[mode], "null"))
         reported_mode = mode;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (snapshot->station[i].calib_seq != reported_calib[i] && snapshot->station[i].reference_known &&
+            publish_calibrated_event(i + 1u, snapshot->station[i].reference_mm))
+            reported_calib[i] = snapshot->station[i].calib_seq;
+    }
 }
 
 static bool token_ok(const char *text);

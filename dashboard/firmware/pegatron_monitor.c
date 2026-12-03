@@ -529,8 +529,10 @@ void pegatron_monitor_tick(const pegatron_snapshot *snapshot, bool changed) {
         // Keep the will immutable during an active MQTT connection attempt.
         snprintf(link_id, sizeof link_id, "%016" PRIx64, get_rand_64());
         snprintf(will, sizeof will, "{\"schema_version\":1,\"link_id\":\"%s\",\"status\":\"offline\"}", link_id);
+        const char *const mqtt_user = settings.mqtt_user[0] ? settings.mqtt_user : NULL;
+        const char *const mqtt_pass = (mqtt_user && settings.mqtt_password[0]) ? settings.mqtt_password : NULL;
         const struct mqtt_connect_client_info_t info = {
-            .client_id = settings.device_id, .client_user = settings.mqtt_user, .client_pass = settings.mqtt_password,
+            .client_id = settings.device_id, .client_user = mqtt_user, .client_pass = mqtt_pass,
             .keep_alive = 10, .will_topic = availability_topic, .will_msg = will, .will_qos = 1, .will_retain = 1
         };
         connecting = true;

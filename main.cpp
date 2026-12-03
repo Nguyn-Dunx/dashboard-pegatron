@@ -76,6 +76,7 @@ static_assert(RELAY_ACTIVE_LEVEL >= -1 && RELAY_ACTIVE_LEVEL <= 1, "RELAY_ACTIVE
 #define SERVO_INIT_MS 250        // TRE_KHOI_DONG: on dinh vi tri goc khi boot
 #define SERVO_PUSH_MS 300        // TRE_DAY_RA: du thoi gian day het 7cm va dut khoat
 #define SERVO_RECOVER_MS 300     // TRE_THU_VE: thu het 7cm ve goc roi ngat xung giu (detach)
+#define SERVO_MANUAL_POWER_PRECHARGE_MS 150 // Cho relay MY4 + Buck 2 len du 5V khi test tu IDLE
 #define SERVO_MIN_US 500         // Dai xung rong SG90 (500us - 2500us)
 #define SERVO_MAX_US 2500        // SG90 toi da ~2500us; kiem tra co khi truoc khi tang PUSH
 #define LM393_CLEAR_MS 30        // Phoi da xu ly phai roi LM393 >= ms nay truoc khi nhan phoi tiep
@@ -169,6 +170,8 @@ struct Station
     uint32_t measurement_ticket = 0;
     uint32_t missed_count = 0;
     bool manual_test_active = false;
+    bool manual_test_pending = false;
+    uint32_t manual_test_ready_ms = 0;
     bool servo = false;
     Station1TrialGate servo_gate{};
     uint position_pin = 0;
@@ -513,9 +516,16 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
     servoApplyStage(s);
 }
 
+static bool anyManualTestActive()
+{
+    return stations[0].manual_test_active || stations[1].manual_test_active;
+}
+
 // Stop whatever the station is doing (solenoid release or servo home).
 static void stationRelease(Station &s, uint32_t now)
 {
+    s.manual_test_pending = false;
+    s.manual_test_active = false;
     if (s.servo)
     {
         servoAbort(s);
@@ -531,7 +541,7 @@ static const char *fsmStateName(sorter_core::SystemState st);
 
 static inline bool estopTriggered() { return control_panel::estopTriggered(); }
 static inline bool stopOpen() { return control_panel::stopOpen(); }
-static inline void relayUpdate() { control_panel::syncRelay(system_fsm); }
+static inline void relayUpdate() { control_panel::syncRelay(system_fsm, anyManualTestActive()); }
 static inline const char *controlBlockReason() { return control_panel::blockReason(system_fsm); }
 
 static void pollControls()
@@ -539,32 +549,51 @@ static void pollControls()
     control_panel::update(system_fsm, sorting_enabled, [](uint32_t now)
                           {
         for (Station &s : stations) {
-            s.manual_test_active = false;
             stationRelease(s, now);
             s.detector.reset();
             s.state = ST_IDLE;
-        } });
+        } }, anyManualTestActive());
 }
 #endif
 
 static bool stationActive(const Station &s)
 {
-    return s.servo ? s.servo_gate.stage == TrialStage::Extended : s.actuator.is_on();
+    return s.servo ? (s.manual_test_pending || s.servo_gate.stage == TrialStage::Extended) : s.actuator.is_on();
 }
 
-// Bench push. Caller has already checked FSM is Idle and sensor_ok.
+static bool startServoManualPush(Station &s, uint32_t now)
+{
+    if (!s.servo_gate.force_push(now))
+        return false;
+    s.manual_test_active = true;
+    ++s.push_count;
+    servoWrite(s, s.servo_push_us);
+    printf("[%s] TEST: servo GP%u day (%u us) | RL26=%u\n",
+           s.name, (unsigned)s.sol_pin, (unsigned)s.servo_push_us,
+           (unsigned)gpio_get_out_level(RELAY_PIN));
+    return true;
+}
+
+// Bench push. Caller has already checked FSM is safe and sensor_ok.
 static void stationManualTest(Station &s, uint32_t now)
 {
     if (s.servo)
     {
-        if (!s.servo_gate.force_push(now))
+        if (s.manual_test_pending || s.servo_gate.stage != TrialStage::Idle)
             return;
-        s.manual_test_active = true;
-        ++s.push_count;
-        servoWrite(s, s.servo_push_us);
-        printf("[%s] TEST: servo GP%u day (%u us) | RL26=%u\n",
-               s.name, (unsigned)s.sol_pin, (unsigned)s.servo_push_us,
-               (unsigned)gpio_get_out_level(RELAY_PIN));
+        if (RELAY_ACTIVE_LEVEL >= 0 && gpio_get_out_level(RELAY_PIN) != RELAY_ACTIVE_LEVEL)
+        {
+            // Relay MY4 dang ngat nguon Buck 2 (5V servo): dong RL26 truoc va cho 5V on dinh.
+            s.manual_test_active = true;
+            s.manual_test_pending = true;
+            s.manual_test_ready_ms = now + SERVO_MANUAL_POWER_PRECHARGE_MS;
+            relayUpdate();
+            s.state = ST_ACTIVE;
+            printf("[%s] TEST: dong RL26 cap nguon servo, cho %u ms...\n",
+                   s.name, (unsigned)SERVO_MANUAL_POWER_PRECHARGE_MS);
+            return;
+        }
+        startServoManualPush(s, now);
     }
     else if (s.actuator.trigger_manual(now, s.on_time_ms))
     {
@@ -737,11 +766,13 @@ static void stationUpdate(Station &s)
     // 1. Kiem tra ket noi cam bien
     if (!s.sensor_ok)
     {
+        s.manual_test_pending = false;
+        s.manual_test_active = false;
         if (s.servo)
             servoStep(s, now, system_fsm.state() == sorter_core::SystemState::Running);
         else
             stationRelease(s, now);
-        s.manual_test_active = false;
+        relayUpdate();
         s.measurement_ticket = 0;
         s.detector.reset();
         s.state = ST_IDLE;
@@ -807,9 +838,32 @@ static void stationUpdate(Station &s)
         (system_fsm.state() == sorter_core::SystemState::Idle && s.manual_test_active);
     if (s.servo)
     {
-        servoStep(s, now, allow_actuation);
-        if (s.servo_gate.stage == TrialStage::Idle)
-            s.manual_test_active = false;
+        if (s.manual_test_pending)
+        {
+            if (!allow_actuation)
+            {
+                stationRelease(s, now);
+                relayUpdate();
+            }
+            else if (static_cast<int32_t>(now - s.manual_test_ready_ms) >= 0)
+            {
+                s.manual_test_pending = false;
+                if (!startServoManualPush(s, now))
+                {
+                    s.manual_test_active = false;
+                    relayUpdate();
+                }
+            }
+        }
+        else
+        {
+            servoStep(s, now, allow_actuation);
+            if (s.servo_gate.stage == TrialStage::Idle && s.manual_test_active)
+            {
+                s.manual_test_active = false;
+                relayUpdate();
+            }
+        }
     }
     else
     {
@@ -1076,7 +1130,7 @@ static const char *denyReason(pegatron_action action, unsigned station)
             return "FAULT_ACTIVE";
         if (!s.sensor_ok)
             return "TOF_UNAVAILABLE";
-        return s.state == ST_IDLE ? nullptr : "STATION_BUSY";
+        return (!s.manual_test_pending && s.state == ST_IDLE) ? nullptr : "STATION_BUSY";
     }
     default:
         return "NOT_SUPPORTED";
@@ -1138,11 +1192,11 @@ static void runCommands()
                 sorting_enabled = false;
                 for (Station &s : stations)
                 { // Release at once, drop pending delayed pushes.
-                    s.manual_test_active = false;
                     stationRelease(s, now);
                     s.detector.reset();
                     s.state = ST_IDLE;
                 }
+                relayUpdate();
             }
             else
             { // PEGATRON_TEST: one normal pulse; the state machine ends it.
@@ -1525,11 +1579,6 @@ static void handleSerialCommands()
         if (!s.sensor_ok)
         {
             printf("[%s] CANH BAO: ToF chua san sang nhung van cho phep test Servo...\n", s.name);
-        }
-        if (gpio_get_out_level(RELAY_PIN) == 0)
-        {
-            printf("[%s] LUU Y: RL26=0 (MY4 dang ngat). Neu servo khong chay, hay bam START (RL26=1) roi bam lai phim %c!\n",
-                   s.name, ch);
         }
         stationManualTest(s, now);
     }

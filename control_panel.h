@@ -45,10 +45,11 @@ namespace control_panel
         return nullptr;
     }
 
-    static inline void syncRelay(const sorter_core::SystemFsm &fsm)
+    static inline void syncRelay(const sorter_core::SystemFsm &fsm, bool allow_manual_power = false)
     {
         static int last_level = -1;
-        const bool run = (fsm.state() == sorter_core::SystemState::Running) &&
+        const bool manual_power = allow_manual_power && (fsm.state() == sorter_core::SystemState::Idle);
+        const bool run = ((fsm.state() == sorter_core::SystemState::Running) || manual_power) &&
                          !stopOpen() && !estopTriggered();
         const int level = run ? RELAY_ACTIVE_LEVEL : !RELAY_ACTIVE_LEVEL;
         gpio_put(RELAY_PIN, level);
@@ -57,7 +58,8 @@ namespace control_panel
             last_level = level;
             printf("[RELAY] GP%u=%d luc t=%lu ms (%s)\n", (unsigned)RELAY_PIN, level,
                    (unsigned long)nowMs(),
-                   run ? "RUN: 3.3V hut relay -> NO dong" : "STOP: 0V nha relay -> NO ho");
+                   run ? (manual_power ? "TEST: 3.3V cap nguon servo -> NO dong" : "RUN: 3.3V hut relay -> NO dong")
+                       : "STOP: 0V nha relay -> NO ho");
         }
     }
 
@@ -78,11 +80,12 @@ namespace control_panel
     }
 
     template <typename StopCleanupFn>
-    static inline void update(sorter_core::SystemFsm &fsm, bool &sorting_enabled, StopCleanupFn on_stop_cleanup)
+    static inline void update(sorter_core::SystemFsm &fsm, bool &sorting_enabled, StopCleanupFn on_stop_cleanup,
+                              bool allow_manual_power = false)
     {
         if (IGNORE_BUTTONS)
         {
-            syncRelay(fsm);
+            syncRelay(fsm, allow_manual_power);
             return;
         }
 
@@ -139,7 +142,7 @@ namespace control_panel
         }
 
         last_start_pressed = start_pressed;
-        syncRelay(fsm);
+        syncRelay(fsm, allow_manual_power);
     }
 
 } // namespace control_panel

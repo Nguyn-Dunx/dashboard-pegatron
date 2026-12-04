@@ -4,11 +4,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-ACTIONS = ("ENABLE_SORTING", "PAUSE_SORTING", "TEST_PUSHER", "CALIBRATE_TOF")
+ACTIONS = ("ENABLE_SORTING", "PAUSE_SORTING", "TEST_PUSHER", "CALIBRATE_TOF", "SET_REFERENCE")
 TRAYS = ("S", "M", "L")
 FRESH_SECONDS = 3
 COMMAND_SECONDS = 5
-Action = Literal["ENABLE_SORTING", "PAUSE_SORTING", "TEST_PUSHER", "CALIBRATE_TOF"]
+Action = Literal["ENABLE_SORTING", "PAUSE_SORTING", "TEST_PUSHER", "CALIBRATE_TOF", "SET_REFERENCE"]
 Mode = Literal["idle", "sorting", "maintenance", "fault"]
 SpeedSource = Literal["stopped", "waiting", "tof_lm393", "tof_pair"]
 Token = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
@@ -96,6 +96,7 @@ class Permissions(StrictModel):
     PAUSE_SORTING: Permission
     TEST_PUSHER: StationPermissions
     CALIBRATE_TOF: StationPermissions
+    SET_REFERENCE: StationPermissions | None = None
 
 
 class Telemetry(Versioned):
@@ -132,11 +133,14 @@ class Event(Versioned):
 class CommandInput(StrictModel):
     action: Action
     station: StationId | None = None
+    reference_mm: Annotated[float, Field(ge=50, le=250, allow_inf_nan=False)] | None = None
 
     @model_validator(mode="after")
     def validate_station(self):
-        if (self.action in ("TEST_PUSHER", "CALIBRATE_TOF")) != (self.station is not None):
-            raise ValueError("Station is required only for test and calibration")
+        if (self.action in ("TEST_PUSHER", "CALIBRATE_TOF", "SET_REFERENCE")) != (self.station is not None):
+            raise ValueError("Station is required only for test, calibration, and reference setting")
+        if (self.action == "SET_REFERENCE") != (self.reference_mm is not None):
+            raise ValueError("Reference height in mm is required only for SET_REFERENCE")
         return self
 
 

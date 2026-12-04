@@ -178,6 +178,7 @@ class SimulatedSorter:
                 "PAUSE_SORTING": permission("PAUSE_SORTING"),
                 "TEST_PUSHER": {f"station_{i}": permission("TEST_PUSHER", i) for i in (1, 2)},
                 "CALIBRATE_TOF": {f"station_{i}": permission("CALIBRATE_TOF", i) for i in (1, 2)},
+                "SET_REFERENCE": {f"station_{i}": permission("SET_REFERENCE", i) for i in (1, 2)},
             },
             **{f"station_{i + 1}": {"height_mm": self.heights[i], "sample_valid": True,
                                   "distance_mm": self.references[i] - self.heights[i],
@@ -271,6 +272,16 @@ class SimulatedSorter:
             self.belt_speed = 0.0
             self.cancel("PAUSED", now)
             self.answer(command, now=now)
+        elif command.action == "SET_REFERENCE":
+            if command.reference_mm is None or not (50.0 <= command.reference_mm <= 250.0):
+                self.answer(command, "REFERENCE_OUT_OF_RANGE", now)
+                return
+            index = command.station - 1
+            reference = round(command.reference_mm, 1)
+            self.references[index] = reference
+            self.event("calibrated", "CALIBRATED", station=command.station, reference_mm=reference)
+            self.answer(command, now=now)
+            self.dirty = True
         else:
             index = command.station - 1
             if command.action == "TEST_PUSHER":

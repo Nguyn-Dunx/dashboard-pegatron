@@ -9,13 +9,14 @@
 // within the travel window cannot be proven. Upgrade: encoder-based item tracking.
 enum class TrialStage { Idle, Extended, Recovery };
 enum class TrialEvent { None, Push, Passed, Returned, Ready, TimedOut, Unmatched,
-                        SensorLost, NotReady, Busy, SyncLost };
+                        SensorLost, NotReady, Busy, SyncLost, TooEarly };
 
 struct Station1TrialGate {
     static constexpr std::size_t QUEUE_MAX = 8;
 
     // Calibratable timings (ms). Defaults are starting values; tune on the bench.
     std::uint32_t position_stable_ms = 10;  // LM393 must stay active this long (noise filter)
+    std::uint32_t min_travel_ms = 0;        // 0 disables minimum ToF->LM393 transit guard
     std::uint32_t wait_limit_ms = 1500;     // max time from ToF start to LM393; expiry loses synchronization
     std::uint32_t push_ms = 160;            // servo held at PUSH (SG90 ~150 ms for 90 deg at 5 V)
     std::uint32_t recover_ms = 150;         // time for the servo to retract to HOME
@@ -36,6 +37,7 @@ struct Station1TrialGate {
     bool q_ready[QUEUE_MAX]{};
     std::uint32_t q_ticket[QUEUE_MAX]{};
     std::uint32_t q_time[QUEUE_MAX]{};
+    std::uint32_t q_origin[QUEUE_MAX]{};
     std::size_t q_head = 0;
     std::size_t q_count = 0;
 
@@ -50,7 +52,7 @@ struct Station1TrialGate {
         report_sync_loss = false;
     }
 
-    constexpr std::uint32_t reserve(std::uint32_t now) {
+    constexpr std::uint32_t reserve(std::uint32_t now, std::uint32_t origin_ms = 0) {
         if (!synchronized) return 0;
         if (q_count == QUEUE_MAX) {
             lose_sync();
@@ -63,6 +65,7 @@ struct Station1TrialGate {
         q_ready[i] = false;
         q_ticket[i] = next_ticket;
         q_time[i] = now;
+        q_origin[i] = (origin_ms != 0) ? origin_ms : now;
         ++q_count;
         return next_ticket;
     }
@@ -81,7 +84,11 @@ struct Station1TrialGate {
     }
 
     constexpr bool enqueue(bool push, std::uint32_t now) {
-        const auto ticket = reserve(now);
+        return enqueue(push, now, now);
+    }
+
+    constexpr bool enqueue(bool push, std::uint32_t now, std::uint32_t origin_ms) {
+        const auto ticket = reserve(now, origin_ms);
         return complete(ticket, push);
     }
 
@@ -149,6 +156,10 @@ struct Station1TrialGate {
         if (q_count == 0) {
             lose_sync();
             return TrialEvent::Unmatched;
+        }
+        if (min_travel_ms > 0 &&
+            static_cast<std::uint32_t>(position_since - q_origin[q_head]) < min_travel_ms) {
+            return TrialEvent::TooEarly;  // Do not pop upstream box ticket for an unqueued front box.
         }
         const bool ready = q_ready[q_head];
         const bool push = q_push[q_head];

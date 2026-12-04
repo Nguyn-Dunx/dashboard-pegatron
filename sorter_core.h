@@ -103,6 +103,7 @@ struct StationConfig {
     double m_max_mm = 20.0;
     double l_min_mm = 22.0;
     double l_max_mm = 100.0;
+    std::size_t start_samples = 1;
     std::size_t min_valid_samples = 10;
     std::size_t clear_samples = 2;
     double max_valid_distance_mm = 4000.0;
@@ -127,6 +128,7 @@ constexpr bool config_valid(const StationConfig& cfg) noexcept {
            is_finite(cfg.k) && cfg.k > 0.0 &&
            is_finite(cfg.c) &&
            bounds_ok &&
+           cfg.start_samples >= 1 && cfg.start_samples <= cfg.min_valid_samples &&
            cfg.min_valid_samples >= 5 && cfg.min_valid_samples <= MAX_MEDIAN_SAMPLES &&
            cfg.clear_samples >= 1 && cfg.clear_samples <= MAX_MEDIAN_SAMPLES &&
            cfg.max_session_ms > 0 && cfg.max_session_ms < 0x80000000U &&
@@ -182,13 +184,17 @@ public:
             return {};
         }
         if (state_ == State::Idle) {
-            if (!valid || distance_mm >= cfg_.h0_mm - cfg_.detect_delta_mm) return {};
-            state_ = State::Collecting;
-            t0_ms_ = now_ms;
+            if (!valid || distance_mm >= cfg_.h0_mm - cfg_.detect_delta_mm) {
+                sample_count_ = 0;
+                return {};
+            }
+            if (sample_count_ == 0) t0_ms_ = now_ms;
             samples_[sample_count_++] = distance_mm;
+            if (sample_count_ < cfg_.start_samples) return {};
+            state_ = State::Collecting;
             DetectionResult result{};
             result.started = true;
-            result.t0_ms = now_ms;
+            result.t0_ms = t0_ms_;
             return result;
         }
         if (now_ms - t0_ms_ >= cfg_.max_session_ms)

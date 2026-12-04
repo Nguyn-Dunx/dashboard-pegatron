@@ -12,10 +12,11 @@ extern "C" {
 // The monitor never touches GPIO. It validates MQTT commands and hands them to
 // the control core through a queue; the control core executes and answers.
 typedef enum { PEGATRON_IDLE, PEGATRON_SORTING, PEGATRON_MAINTENANCE, PEGATRON_FAULT } pegatron_mode;
-typedef enum { PEGATRON_ENABLE, PEGATRON_PAUSE, PEGATRON_TEST, PEGATRON_CALIBRATE } pegatron_action;
+typedef enum { PEGATRON_ENABLE, PEGATRON_PAUSE, PEGATRON_TEST, PEGATRON_CALIBRATE, PEGATRON_SET_REFERENCE } pegatron_action;
 typedef struct {
     pegatron_action action;
-    uint8_t station;           // 1 or 2 for TEST/CALIBRATE, else 0.
+    uint8_t station;           // 1 or 2 for TEST/CALIBRATE/SET_REFERENCE, else 0.
+    uint16_t reference_mm_x10; // Used by SET_REFERENCE (tenths of mm).
     char request_id[65];
 } pegatron_command;
 typedef struct {
@@ -81,8 +82,8 @@ typedef struct {
     bool tof_unavailable[2];
     pegatron_station station[2];
     // NULL means allowed. Otherwise a static reason string.
-    // Order: ENABLE, PAUSE, TEST 1/2, CALIBRATE 1/2.
-    const char *deny[6];
+    // Order: ENABLE, PAUSE, TEST 1/2, CALIBRATE 1/2, SET_REFERENCE 1/2.
+    const char *deny[8];
     bool tray_confirmed[3];    // S, M, L. True only for a commissioned sensor.
     uint32_t tray_count[3];
     pegatron_belt_speed belt;

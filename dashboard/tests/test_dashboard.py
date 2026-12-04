@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import paho.mqtt.client as mqtt
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app import Dashboard, app, wall_time
 from broker.dev_broker import make_broker
@@ -273,6 +274,23 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(calibration([80.0] * 49, 80.0)[1], "TOO_FEW_SAMPLES")
         self.assertEqual(calibration([80.0] * 49 + [84.0], 80.0)[1], "UNSTABLE_SURFACE")
         self.assertEqual(calibration([86.0] * 50, 80.0)[1], "REFERENCE_OUT_OF_RANGE")
+
+    def test_manual_set_reference_command_updates_reference_and_emits_event(self):
+        sim = SimulatedSorter("maintenance", now=0)
+        sim.start_link("link1")
+        cmd = self.command(sim, "SET_REFERENCE", 1, reference_mm=97.5)
+        sim.command(cmd, 0.1)
+        out = sim.drain(0.2)
+        self.assertTrue(any(leaf == "ack" and '"reason":"OK"' in payload for leaf, payload, _ in out))
+        self.assertTrue(any(leaf == "events" and '"kind":"calibrated"' in payload and "97.5" in payload for leaf, payload, _ in out))
+        self.assertEqual(sim.references[0], 97.5)
+        tel = Telemetry.model_validate(sim.telemetry(0.3))
+        self.assertEqual(tel.station_1.reference_mm, 97.5)
+        self.assertTrue(tel.permissions.SET_REFERENCE.station_1.allowed)
+        with self.assertRaises(ValidationError):
+            CommandInput.model_validate({"action": "SET_REFERENCE", "station": 1, "reference_mm": 40.0})
+        with self.assertRaises(ValidationError):
+            CommandInput.model_validate({"action": "ENABLE_SORTING", "reference_mm": 97.0})
 
     def test_simulator_belt_speed_transitions(self):
         sim = SimulatedSorter("normal", now=0)

@@ -227,6 +227,22 @@ constexpr bool detector_and_gate_reject_late_completion() {
            !g.complete(ticket, true) && g.q_count == 0 && g.stage == S::Idle;
 }
 
+constexpr bool too_early_lm393_preserves_ticket_for_following_box() {
+    auto g = base();
+    g.min_travel_ms = 750;
+    g.wait_limit_ms = 2500;
+    // Upstream L box starts at ToF at t0=1000, queued at t=1250.
+    g.enqueue(true, 1250, 1000);
+    Run r;
+    // Front unqueued S box triggers LM393 at t=1300..1500 (age 300 ms < 750 ms): must NOT consume L's PUSH.
+    run(g, r, 1250, 1550, 1300, 1480);
+    if (r.push != 0 || g.q_count != 1 || !g.synchronized) return false;
+    // Upstream L box actually arrives at LM393 at t=2350 (age 1350 ms >= 750 ms): consumes L's PUSH cleanly.
+    run(g, r, 1550, 2900, 2350, 2600);
+    return r.push == 1 && r.timed_out == 0 && g.q_count == 0;
+}
+
+static_assert(too_early_lm393_preserves_ticket_for_following_box());
 static_assert(arrivals_during_push_and_recovery_are_consumed());
 static_assert(synchronization_faults_latch_until_reset());
 static_assert(gate_clock_wrap_is_safe());

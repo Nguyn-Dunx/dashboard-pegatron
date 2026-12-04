@@ -275,7 +275,9 @@ class Dashboard:
             return "MONITOR_ONLY"
         if self.latest.estop is not False and not (self.estop_absent and self.latest.estop is None):
             return "ESTOP_UNKNOWN" if self.latest.estop is None else "ESTOP"
-        permission = getattr(self.latest.permissions, action)
+        permission = getattr(self.latest.permissions, action, None)
+        if permission is None:
+            return "NOT_SUPPORTED"
         if station is not None:
             permission = getattr(permission, f"station_{station}")
         if not permission.allowed:
@@ -294,7 +296,7 @@ class Dashboard:
             trays = sample.trays.model_dump() if sample else dict.fromkeys(("S", "M", "L"))
             controls = {}
             for action in ACTIONS:
-                if action in ("TEST_PUSHER", "CALIBRATE_TOF"):
+                if action in ("TEST_PUSHER", "CALIBRATE_TOF", "SET_REFERENCE"):
                     controls[action] = {str(i): self.blocked_reason(action, i, now) for i in (1, 2)}
                 else:
                     controls[action] = self.blocked_reason(action, None, now)
@@ -433,7 +435,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/api/status")

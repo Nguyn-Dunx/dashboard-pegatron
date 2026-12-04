@@ -136,6 +136,23 @@ constexpr bool two_stations_route_each_size() {
     return true;
 }
 
+constexpr bool multi_sample_start_filters_single_spike() {
+    auto c = production_config();
+    c.start_samples = 2;
+    ItemDetector d(c);
+    // Single dip followed by belt clearance must NOT start a session.
+    if (d.feed(67, 10).started || d.state() != ItemDetector::State::Idle) return false;
+    if (d.feed(98, 20).started || d.state() != ItemDetector::State::Idle) return false;
+    // Two consecutive object samples open Collecting with t0_ms of the first sample and retain both.
+    if (d.feed(66, 100).started) return false;
+    const auto start = d.feed(66, 120);
+    if (!start.started || start.t0_ms != 100 || d.state() != ItemDetector::State::Collecting) return false;
+    for (std::uint32_t i = 2; i < 10; ++i) d.feed(66, 100 + i * 20);
+    d.feed(100, 300);
+    const auto done = d.feed(100, 320);
+    return done.ready && done.total_samples == 10 && done.size == Size::L && done.action == Action::Push;
+}
+
 constexpr bool invalid_samples_keep_temporal_slots() {
     ItemDetector d(production_config());
     if (d.feed(-1, 0).started) return false;
@@ -213,6 +230,7 @@ constexpr bool configuration_and_boundaries() {
     return !config_valid(c);
 }
 
+static_assert(multi_sample_start_filters_single_spike());
 static_assert(test_classify_and_route());
 static_assert(test_height_and_median());
 static_assert(complete_passage_trims_before_sorting());

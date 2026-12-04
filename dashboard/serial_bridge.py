@@ -337,6 +337,10 @@ class SerialState:
                     "station_1": test_or_calib_perm(1),
                     "station_2": test_or_calib_perm(2),
                 },
+                "SET_REFERENCE": {
+                    "station_1": _perm(False, "NOT_SUPPORTED"),
+                    "station_2": _perm(False, "NOT_SUPPORTED"),
+                },
             },
         }
 

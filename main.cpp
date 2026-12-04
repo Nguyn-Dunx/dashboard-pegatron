@@ -107,15 +107,15 @@ static_assert(SERVO2_PUSH_US >= SERVO_MIN_US && SERVO2_PUSH_US <= SERVO_MAX_US, 
 #endif
 #if USE_SORTER_ENGINE
 #define DEFAULT_H0_MM 89.0       // Mat bang tai thuc te ~88-92mm (dung neu luc boot bi vat che ToF)
-#define DETECT_DELTA_MM 8.0      // Nguong phat hien vat thap hon mat bang (mm), cao hon nhieu bang trong
-#define CLEAR_DELTA_MM 4.0       // Tre hysteresis mo khoa WaitClear (mm), tach biet S voi bang trong
+#define DETECT_DELTA_MM 6.5      // Nguong phat hien vat thap hon mat bang (mm), ket hop loc Median-3 + 2 mau lien tiep
+#define CLEAR_DELTA_MM 3.0       // Tre hysteresis mo khoa WaitClear (mm), giu lien mach phoi thap (S)
 #define THRESHOLD_SM_MM 7.0      // Nguong T_SM (<=7mm: S, >7mm: M)
 #define THRESHOLD_ML_MM 20.0     // Nguong T_ML (>20mm: L)
 #define L_HEIGHT_MIN_MM 28.0     // L that 40mm, ToF do ~33 (thap ~7mm). h>=28 la L (Tram 1)
 #define L_HEIGHT_MAX_MM 100.0    // Chieu cao toi da size L (Tram 1)
 #define M_HEIGHT_MIN_MM 18.0     // M that 30mm, ToF do ~22. 18<=h<28 la M di thang; S do ~13-17 (Tram 2 day S)
 #define M_HEIGHT_MAX_MM 28.0     // L duoc xet truoc nen h>=28 la L
-#define MIN_VALID_SAMPLES 6      // Toi thieu 6 mau hop le (~90ms @ 66Hz, loc nhieu bang trong)
+#define MIN_VALID_SAMPLES 5      // Toi thieu 5 mau hop le (~125ms @ 40Hz / 25ms budget, loc nhieu bang trong)
 #define S_HEIGHT_MIN_MM 5.0      // S: [5, M_HEIGHT_MIN_MM), can hieu chuan tren may
 #define SOLENOID_MAX_ON_MS 600   // Chan tren thoi gian hut solenoid (ms)
 #define SOLENOID_MIN_OFF_MS 120  // Thoi gian hoi toi thieu giua hai nhip gat (ms)
@@ -191,7 +191,13 @@ struct Station
     uint16_t raw_mm = 0;      // chan doan: mau ToF tho cuoi cung
     uint8_t raw_status = 255; // chan doan: range_status cuoi cung
     uint32_t bad_samples = 0; // chan doan: so mau khong hop le
+    uint16_t tof_raw_ring[3]{};
+    bool tof_raw_valid_ring[3]{};
+    uint8_t tof_ring_idx = 0;
+    uint8_t tof_ring_count = 0;
+    uint32_t position_log_ms = 0;
     uint32_t calib_seq = 0;
+    bool manual_h0 = false;
     bool web_calib_active = false;
     uint32_t web_calib_start_ms = 0;
     std::size_t web_calib_count = 0;
@@ -389,7 +395,7 @@ static void servoAbort(Station &s)
 
 static const char *sizeName(sorter_core::Size sz);
 
-static void servoQueuePush(Station &s, bool push, uint32_t now)
+static void servoQueuePush(Station &s, bool push, uint32_t origin_ms, uint32_t now)
 {
     auto &g = s.servo_gate;
     if (g.q_count == Station1TrialGate::QUEUE_MAX)
@@ -402,7 +408,32 @@ static void servoQueuePush(Station &s, bool push, uint32_t now)
     g.q_push[idx] = push;
     g.q_ready[idx] = true;
     g.q_time[idx] = now;
+    g.q_origin[idx] = origin_ms;
     ++g.q_count;
+}
+
+static void stationTravelWindowMs(uint32_t &out_min_ms, uint32_t &out_wait_ms)
+{
+    const auto bs = belt_speed.snapshot(true);
+    if (bs.last_known && bs.last_mm_s >= 25.0)
+    {
+        const double exp_ms = (bs.effective_lm_mm / bs.last_mm_s) * 1000.0;
+        double min_ms = exp_ms * 0.55;
+        if (min_ms < 400.0)
+            min_ms = 400.0;
+        if (min_ms > 1200.0)
+            min_ms = 1200.0;
+        double wait_ms = exp_ms * 2.4;
+        if (wait_ms < 2400.0)
+            wait_ms = 2400.0;
+        if (wait_ms > 4000.0)
+            wait_ms = 4000.0;
+        out_min_ms = static_cast<uint32_t>(min_ms);
+        out_wait_ms = static_cast<uint32_t>(wait_ms);
+        return;
+    }
+    out_min_ms = 500u;
+    out_wait_ms = 3200u;
 }
 
 static inline bool beltSpeedRunning()
@@ -440,9 +471,13 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
     if (raw != s.position_last_raw)
     {
         s.position_last_raw = raw;
-        printf("[%s LM393] DO=%u -> %s (t=%lu ms, Q=%u, RL26=%u)\n", s.name, (unsigned)raw,
-               active ? "CO VAT" : "KHONG VAT", (unsigned long)now,
-               (unsigned)s.servo_gate.q_count, (unsigned)gpio_get_out_level(RELAY_PIN));
+        if (s.position_log_ms == 0 || static_cast<uint32_t>(now - s.position_log_ms) >= 20u)
+        {
+            s.position_log_ms = now;
+            printf("[%s LM393] DO=%u -> %s (t=%lu ms, Q=%u, RL26=%u)\n", s.name, (unsigned)raw,
+                   active ? "CO VAT" : "KHONG VAT", (unsigned long)now,
+                   (unsigned)s.servo_gate.q_count, (unsigned)gpio_get_out_level(RELAY_PIN));
+        }
     }
 
     auto &g = s.servo_gate;
@@ -470,6 +505,11 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
     }
 
     // 2. Tu bo ve qua han (khong khoa tram)
+    uint32_t min_travel_ms = 500u;
+    uint32_t wait_limit_ms = 3200u;
+    stationTravelWindowMs(min_travel_ms, wait_limit_ms);
+    g.min_travel_ms = min_travel_ms;
+    g.wait_limit_ms = wait_limit_ms;
     while (g.q_count > 0 && now - g.q_time[g.q_head] >= g.wait_limit_ms)
     {
         g.q_head = (g.q_head + 1) % Station1TrialGate::QUEUE_MAX;
@@ -517,42 +557,28 @@ static void servoStep(Station &s, uint32_t now, bool enabled)
             g.position_timing = false;
             g.need_release = true;
             g.release_timing = false;
+            // Khong goi finish_early() tai LM393 vi ToF cach LM393 ~9.7cm:
+            // hop dang o LM393 khong the la hop dang do o ToF phia sau.
             if (g.q_count == 0)
             {
-                const auto early = s.detector.finish_early();
-                if (early.ready)
-                    recordBeltSpeedMeasurement(s, early, now);
-                if (early.ready &&
-                    (early.action == sorter_core::Action::Push || early.action == sorter_core::Action::Pass))
-                {
-                    const bool push = early.action == sorter_core::Action::Push;
-                    printf(">>> [%s] CHOT SOM TAI LM393: mau=%u (giu %u) | d_med=%.1f mm | h=%.1f mm => SIZE %s -> %s\n",
-                           s.name, (unsigned)early.total_samples, (unsigned)early.kept_samples,
-                           early.median_distance_mm, early.height_mm, sizeName(early.size),
-                           push ? "DAY (PUSH)" : "CHO QUA (PASS)");
-                    if (push)
-                        ++s.total_count;
-                    if (s.detector_cfg.station == 2 && early.size == sorter_core::Size::M)
-                        ++tray_m_count;
-                    servoQueuePush(s, push, now);
-                }
+                printf(">>> [%s] LM393 THAY VAT -> KHONG DAY (hang doi rong)\n", s.name);
             }
-            if (s.detector_cfg.station == 1 && system_fsm.state() == sorter_core::SystemState::Running &&
-                belt_speed.on_lm393_1_trigger(g.position_since))
+            else if (static_cast<uint32_t>(g.position_since - g.q_origin[g.q_head]) < min_travel_ms)
             {
-                const auto bs = belt_speed.snapshot(true);
-                printf("[SPEED] ToF1->LM393: %.1f mm/s (%.2f cm/s) | d_eff=%.1f mm%s\n",
-                       bs.speed_mm_s, bs.speed_mm_s / 10.0, bs.effective_lm_mm,
-                       bs.calibrated ? "" : " [tam tinh]");
-            }
-            if (g.q_count == 0)
-            {
-                if (s.detector.state() == sorter_core::ItemDetector::State::Collecting)
-                    s.detector.reset(); // Huy phep do do dang de khong chot muon tao ve ma cho hop sau
-                printf(">>> [%s] LM393 THAY VAT -> KHONG DAY (hang doi rong, ToF chua chot kip)\n", s.name);
+                const uint32_t age_ms = static_cast<uint32_t>(g.position_since - g.q_origin[g.q_head]);
+                printf(">>> [%s] LM393 THAY VAT -> KHONG DAY (ve dau moi qua ToF %lu ms < %lu ms -> giu lai, con %u ve)\n",
+                       s.name, (unsigned long)age_ms, (unsigned long)min_travel_ms, (unsigned)g.q_count);
             }
             else
             {
+                if (s.detector_cfg.station == 1 && system_fsm.state() == sorter_core::SystemState::Running &&
+                    belt_speed.on_lm393_1_trigger(g.position_since))
+                {
+                    const auto bs = belt_speed.snapshot(true);
+                    printf("[SPEED] ToF1->LM393: %.1f mm/s (%.2f cm/s) | d_eff=%.1f mm%s\n",
+                           bs.speed_mm_s, bs.speed_mm_s / 10.0, bs.effective_lm_mm,
+                           bs.calibrated ? "" : " [tam tinh]");
+                }
                 const bool push = g.q_push[g.q_head];
                 g.q_head = (g.q_head + 1) % Station1TrialGate::QUEUE_MAX;
                 --g.q_count;
@@ -793,8 +819,8 @@ static bool tofInit(Station &s)
         return false;
     }
     s.tof->setDistanceMode(VL53L1X::Medium);  // Che do tam trung (chinh xac cho bang tai)
-    s.tof->setMeasurementTimingBudget(15000); // Requested budget; verify actual dataReady cadence.
-    s.tof->startContinuous(15);               // Current driver ignores period_ms: back-to-back mode.
+    s.tof->setMeasurementTimingBudget(25000); // 25ms integration (~40Hz): giam nhieu photon cho bang tai ~7cm/s
+    s.tof->startContinuous(25);
     if (s.tof->lastI2cError())
     {
         if (s.init_fail_count < 255)
@@ -807,6 +833,8 @@ static bool tofInit(Station &s)
     s.has_valid_target = false;
     s.hit_count = 0;
     s.clear_count = 0;
+    s.tof_ring_idx = 0;
+    s.tof_ring_count = 0;
     s.last_data_ms = millis();
     s.last_poll_ms = s.last_data_ms;
     s.last_recover_ms = s.last_data_ms;
@@ -833,22 +861,52 @@ static bool tofRead(Station &s)
             return false;
         }
         uint8_t status = s.tof->ranging_data.range_status;
+        const bool raw_valid = (status == 0 && d > 0 && d < MAX_VALID_RANGE_MM);
         s.raw_mm = d;
         s.raw_status = status;
-        if (!(status == 0 && d > 0 && d < MAX_VALID_RANGE_MM))
+        if (!raw_valid)
             ++s.bad_samples;
 
-        // Status == 0 la ket qua do hop le va tin cay
-        if (status == 0 && d > 0 && d < MAX_VALID_RANGE_MM)
+        // Loc trung vi truot 3 mau (Median-3) loai gai nhieu +-4..5mm truoc khi do va gui Dashboard
+        s.tof_raw_ring[s.tof_ring_idx] = d;
+        s.tof_raw_valid_ring[s.tof_ring_idx] = raw_valid;
+        s.tof_ring_idx = static_cast<uint8_t>((s.tof_ring_idx + 1u) % 3u);
+        if (s.tof_ring_count < 3u)
+            ++s.tof_ring_count;
+
+        if (s.tof_ring_count < 3u)
         {
-            s.distance_mm = d;
-            s.has_valid_target = true;
+            s.distance_mm = raw_valid ? d : MAX_VALID_RANGE_MM;
+            s.has_valid_target = raw_valid;
         }
         else
         {
-            // Khong co vat the hoac ngoai tam do
-            s.distance_mm = MAX_VALID_RANGE_MM;
-            s.has_valid_target = false;
+            uint16_t vals[3]{};
+            uint8_t n_valid = 0;
+            for (uint8_t k = 0; k < 3u; ++k)
+            {
+                if (s.tof_raw_valid_ring[k])
+                    vals[n_valid++] = s.tof_raw_ring[k];
+            }
+            if (n_valid == 3u)
+            {
+                uint16_t a = vals[0], b = vals[1], c = vals[2];
+                if (a > b) { const uint16_t t = a; a = b; b = t; }
+                if (b > c) { const uint16_t t = b; b = c; c = t; }
+                if (a > b) { const uint16_t t = a; a = b; b = t; }
+                s.distance_mm = b;
+                s.has_valid_target = true;
+            }
+            else if (n_valid == 2u)
+            {
+                s.distance_mm = static_cast<uint16_t>((vals[0] + vals[1] + 1u) / 2u);
+                s.has_valid_target = true;
+            }
+            else
+            {
+                s.distance_mm = MAX_VALID_RANGE_MM;
+                s.has_valid_target = false;
+            }
         }
 
         s.last_data_ms = now;
@@ -898,9 +956,9 @@ static bool stepWebCalib(Station &s, uint32_t now)
         abortWebCalib(s, "LOCAL_OVERRIDE");
         return true;
     }
-    if (tofRead(s) && s.has_valid_target && s.web_calib_count < 30)
+    if (tofRead(s) && s.raw_status == 0 && s.raw_mm > 0 && s.raw_mm < MAX_VALID_RANGE_MM && s.web_calib_count < 30)
     {
-        s.web_calib_samples[s.web_calib_count++] = static_cast<double>(s.distance_mm);
+        s.web_calib_samples[s.web_calib_count++] = static_cast<double>(s.raw_mm);
     }
     if (s.web_calib_count < 30 && static_cast<uint32_t>(now - s.web_calib_start_ms) < 1800u)
         return true;
@@ -932,6 +990,7 @@ static bool stepWebCalib(Station &s, uint32_t now)
     s.detector.set_config(s.detector_cfg);
     s.detector.reset();
     syncStationRawBounds(s);
+    s.manual_h0 = false;
     ++s.calib_seq;
     s.web_calib_active = false;
     s.web_calib_count = 0;
@@ -962,7 +1021,7 @@ static void stationUpdate(Station &s)
                        s.name, (unsigned)rescued.total_samples, rescued.height_mm, sizeName(rescued.size),
                        push ? "DAY (PUSH)" : "CHO QUA (PASS)");
                 if (s.servo)
-                    servoQueuePush(s, push, now);
+                    servoQueuePush(s, push, rescued.t0_ms, now);
                 if (push)
                     ++s.total_count;
                 if (s.detector_cfg.station == 2 && rescued.size == sorter_core::Size::M)
@@ -1016,12 +1075,15 @@ static void stationUpdate(Station &s)
             {
                 const bool valid_decision =
                     res.action == sorter_core::Action::Push || res.action == sorter_core::Action::Pass;
+                const bool real_item_pass =
+                    (res.action == sorter_core::Action::Missed) ||
+                    (res.status == sorter_core::MeasurementStatus::InvalidHeight);
                 const bool push = res.action == sorter_core::Action::Push;
                 if (s.servo)
                 {
-                    if (valid_decision)
+                    if (valid_decision || real_item_pass)
                     {
-                        servoQueuePush(s, push, now);
+                        servoQueuePush(s, push, res.t0_ms, now);
                         printf(">>> [%s] HANG DOI: da xep lenh [%s] cho LM393 (dang cho: %u ve)\n",
                                s.name, push ? "DAY" : "CHO QUA", (unsigned)s.servo_gate.q_count);
                     }
@@ -1307,11 +1369,27 @@ static void printStatus()
 static queue_t snapshot_queue, command_queue, ack_queue, config_queue, config_ack_queue;
 alignas(32) static uint32_t network_stack[2560];
 
+#if USE_SORTER_ENGINE
+static const char *stationActionIdleDeny(const Station &s, bool require_tof)
+{
+    if (system_fsm.state() == sorter_core::SystemState::Running)
+        return "SORTING_ACTIVE";
+    if (system_fsm.estop_active() || system_fsm.state() == sorter_core::SystemState::Estop)
+        return "ESTOP_ACTIVE";
+    if (system_fsm.state() == sorter_core::SystemState::Fault)
+        return "FAULT_ACTIVE";
+    if (require_tof && !s.sensor_ok)
+        return "TOF_UNAVAILABLE";
+    return (!s.manual_test_pending && s.state == ST_IDLE && !s.web_calib_active) ? nullptr : "STATION_BUSY";
+}
+#endif
+
 // One rule set for both the permissions shown on the web and the checks before acting.
 static const char *denyReason(pegatron_action action, unsigned station)
 {
 #if USE_SORTER_ENGINE
-    if (action == PEGATRON_ENABLE || action == PEGATRON_TEST || action == PEGATRON_CALIBRATE)
+    if (action == PEGATRON_ENABLE || action == PEGATRON_TEST ||
+        action == PEGATRON_CALIBRATE || action == PEGATRON_SET_REFERENCE)
     {
         if (const char *reason = controlBlockReason())
             return reason;
@@ -1331,34 +1409,13 @@ static const char *denyReason(pegatron_action action, unsigned station)
     case PEGATRON_PAUSE:
         return system_fsm.state() == sorter_core::SystemState::Running ? nullptr : "ALREADY_PAUSED";
     case PEGATRON_TEST:
-    {
-        const Station &s = stations[station - 1];
-        if (system_fsm.state() == sorter_core::SystemState::Running)
-            return "SORTING_ACTIVE";
-        if (system_fsm.estop_active() || system_fsm.state() == sorter_core::SystemState::Estop)
-        {
-            return "ESTOP_ACTIVE";
-        }
-        if (system_fsm.state() == sorter_core::SystemState::Fault)
-            return "FAULT_ACTIVE";
-        if (!s.sensor_ok)
-            return "TOF_UNAVAILABLE";
-        return (!s.manual_test_pending && s.state == ST_IDLE && !s.web_calib_active) ? nullptr : "STATION_BUSY";
-    }
     case PEGATRON_CALIBRATE:
+    case PEGATRON_SET_REFERENCE:
     {
         if (station != 1 && station != 2)
             return "BAD_STATION";
         const Station &s = stations[station - 1];
-        if (system_fsm.state() == sorter_core::SystemState::Running)
-            return "SORTING_ACTIVE";
-        if (system_fsm.estop_active() || system_fsm.state() == sorter_core::SystemState::Estop)
-            return "ESTOP_ACTIVE";
-        if (system_fsm.state() == sorter_core::SystemState::Fault)
-            return "FAULT_ACTIVE";
-        if (!s.sensor_ok)
-            return "TOF_UNAVAILABLE";
-        return (!s.manual_test_pending && s.state == ST_IDLE && !s.web_calib_active) ? nullptr : "STATION_BUSY";
+        return stationActionIdleDeny(s, action != PEGATRON_SET_REFERENCE);
     }
     default:
         return "NOT_SUPPORTED";
@@ -1439,6 +1496,27 @@ static void runCommands()
                 answer_now = false;
                 printf("[%s] WEB CALIB: bat dau thu 30 mau mat bang trong...\n", s.name);
             }
+            else if (command.action == PEGATRON_SET_REFERENCE)
+            {
+                const double new_h0 = command.reference_mm_x10 / 10.0;
+                if (command.reference_mm_x10 < 500 || command.reference_mm_x10 > 2500 ||
+                    new_h0 >= static_cast<double>(MAX_VALID_RANGE_MM))
+                {
+                    reason = "REFERENCE_OUT_OF_RANGE";
+                }
+                else
+                {
+                    Station &s = stations[command.station - 1];
+                    s.detector_cfg.h0_mm = new_h0;
+                    s.detector.set_config(s.detector_cfg);
+                    s.detector.reset();
+                    syncStationRawBounds(s);
+                    s.manual_h0 = true;
+                    ++s.calib_seq;
+                    saveStationConfigToFlash();
+                    printf("[%s] CHINH TAY H0=%.1fmm (da luu Flash)\n", s.name, new_h0);
+                }
+            }
             else
             { // PEGATRON_TEST: one normal pulse; the state machine ends it.
                 Station &s = stations[command.station - 1];
@@ -1496,6 +1574,8 @@ static pegatron_snapshot makeSnapshot()
     snapshot.deny[3] = denyReason(PEGATRON_TEST, 2);
     snapshot.deny[4] = denyReason(PEGATRON_CALIBRATE, 1);
     snapshot.deny[5] = denyReason(PEGATRON_CALIBRATE, 2);
+    snapshot.deny[6] = denyReason(PEGATRON_SET_REFERENCE, 1);
+    snapshot.deny[7] = denyReason(PEGATRON_SET_REFERENCE, 2);
     for (unsigned i = 0; i < 2; ++i)
     {
         const Station &source = stations[i];
@@ -1651,9 +1731,9 @@ static void runCalibC1(bool interactive = false)
         for (int i = 0; i < 2; ++i)
         {
             if (stations[i].sensor_ok && count[i] < C1_TARGET && tofRead(stations[i]) &&
-                stations[i].has_valid_target)
+                stations[i].raw_status == 0 && stations[i].raw_mm > 0 && stations[i].raw_mm < MAX_VALID_RANGE_MM)
             {
-                samples[i][count[i]++] = static_cast<double>(stations[i].distance_mm);
+                samples[i][count[i]++] = static_cast<double>(stations[i].raw_mm);
             }
         }
         sleep_ms(2);
@@ -1662,6 +1742,12 @@ static void runCalibC1(bool interactive = false)
     for (int i = 0; i < 2; ++i)
     {
         Station &s = stations[i];
+        if (!interactive && s.manual_h0)
+        {
+            printf("[%s] Giu moc H0=%.1fmm chinh tay tu Flash (bo qua calib boot)\n",
+                   s.name, s.detector_cfg.h0_mm);
+            continue;
+        }
         if (count[i] == 0)
         {
             printf("[%s] CALIB C1 BO QUA: khong co du lieu ToF\n", s.name);
@@ -1681,6 +1767,7 @@ static void runCalibC1(bool interactive = false)
         s.detector.set_config(s.detector_cfg);
         s.detector.reset();
         syncStationRawBounds(s);
+        s.manual_h0 = false;
         if (interactive)
             ++s.calib_seq;
     }
@@ -1695,7 +1782,7 @@ static void runCalibC1(bool interactive = false)
 }
 
 #define CFG_FLASH_MAGIC 0x50474331u
-#define CFG_FLASH_VERSION 2u
+#define CFG_FLASH_VERSION 3u
 #define CFG_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 2u * FLASH_SECTOR_SIZE)
 
 struct StationConfigBlobV1
@@ -1713,6 +1800,22 @@ struct StationConfigBlobV1
     uint32_t checksum;
 };
 
+struct StationConfigBlobV2
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t l_min_x10;
+    uint16_t l_max_x10;
+    uint16_t m_min_x10;
+    uint16_t m_max_x10;
+    uint16_t s1_on_ms;
+    uint16_t s2_on_ms;
+    uint16_t min_off_ms;
+    uint16_t h0_1_x10;
+    uint16_t h0_2_x10;
+    uint32_t checksum;
+};
+
 struct StationConfigBlob
 {
     uint32_t magic;
@@ -1726,6 +1829,8 @@ struct StationConfigBlob
     uint16_t min_off_ms;
     uint16_t h0_1_x10;
     uint16_t h0_2_x10;
+    uint8_t manual_h0_mask;
+    uint8_t reserved;
     uint32_t checksum;
 };
 static_assert(sizeof(StationConfigBlob) <= FLASH_PAGE_SIZE, "StationConfigBlob must fit in one flash page");
@@ -1790,6 +1895,7 @@ static void saveStationConfigToFlash()
     blob.min_off_ms = cur.min_off_ms;
     blob.h0_1_x10 = static_cast<uint16_t>(toTenths(stations[0].detector_cfg.h0_mm));
     blob.h0_2_x10 = static_cast<uint16_t>(toTenths(stations[1].detector_cfg.h0_mm));
+    blob.manual_h0_mask = static_cast<uint8_t>((stations[0].manual_h0 ? 1u : 0u) | (stations[1].manual_h0 ? 2u : 0u));
     blob.checksum = stationConfigChecksum(blob);
 
     uint8_t page[FLASH_PAGE_SIZE];
@@ -1869,15 +1975,41 @@ static void loadStationConfigFromFlash()
     if (blob.magic == CFG_FLASH_MAGIC && blob.version == CFG_FLASH_VERSION &&
         blob.checksum == stationConfigChecksum(blob))
     {
-        if (PEGATRON_REFERENCE_1_MM <= 0 && blob.h0_1_x10 >= 750 && blob.h0_1_x10 <= 1200)
+        if (PEGATRON_REFERENCE_1_MM <= 0 && blob.h0_1_x10 >= 500 && blob.h0_1_x10 <= 2500)
+        {
             stations[0].detector_cfg.h0_mm = blob.h0_1_x10 / 10.0;
-        if (PEGATRON_REFERENCE_2_MM <= 0 && blob.h0_2_x10 >= 750 && blob.h0_2_x10 <= 1200)
+            stations[0].manual_h0 = (blob.manual_h0_mask & 1u) != 0;
+        }
+        if (PEGATRON_REFERENCE_2_MM <= 0 && blob.h0_2_x10 >= 500 && blob.h0_2_x10 <= 2500)
+        {
             stations[1].detector_cfg.h0_mm = blob.h0_2_x10 / 10.0;
+            stations[1].manual_h0 = (blob.manual_h0_mask & 2u) != 0;
+        }
         if (applyStationConfig(blob.l_min_x10 / 10.0, blob.l_max_x10 / 10.0,
                                blob.m_min_x10 / 10.0, blob.m_max_x10 / 10.0,
                                blob.s1_on_ms, 0, blob.s2_on_ms, 0, blob.min_off_ms, false))
         {
-            printf("[CFG] Da nap cau hinh & H0=(%.1f, %.1f) luu san tu Flash.\n",
+            printf("[CFG] Da nap cau hinh & H0=(%.1f, %.1f) luu san tu Flash (mask=%u).\n",
+                   stations[0].detector_cfg.h0_mm, stations[1].detector_cfg.h0_mm,
+                   (unsigned)blob.manual_h0_mask);
+        }
+        return;
+    }
+
+    StationConfigBlobV2 v2{};
+    memcpy(&v2, reinterpret_cast<const void *>(XIP_BASE + CFG_FLASH_OFFSET), sizeof v2);
+    if (v2.magic == CFG_FLASH_MAGIC && v2.version == 2u &&
+        v2.checksum == stationConfigChecksum(v2))
+    {
+        if (PEGATRON_REFERENCE_1_MM <= 0 && v2.h0_1_x10 >= 750 && v2.h0_1_x10 <= 1200)
+            stations[0].detector_cfg.h0_mm = v2.h0_1_x10 / 10.0;
+        if (PEGATRON_REFERENCE_2_MM <= 0 && v2.h0_2_x10 >= 750 && v2.h0_2_x10 <= 1200)
+            stations[1].detector_cfg.h0_mm = v2.h0_2_x10 / 10.0;
+        if (applyStationConfig(v2.l_min_x10 / 10.0, v2.l_max_x10 / 10.0,
+                               v2.m_min_x10 / 10.0, v2.m_max_x10 / 10.0,
+                               v2.s1_on_ms, 0, v2.s2_on_ms, 0, v2.min_off_ms, false))
+        {
+            printf("[CFG] Da nap cau hinh & H0=(%.1f, %.1f) luu san tu Flash (v2).\n",
                    stations[0].detector_cfg.h0_mm, stations[1].detector_cfg.h0_mm);
         }
         return;
@@ -2140,8 +2272,9 @@ int main()
         cfg.m_min_mm = M_HEIGHT_MIN_MM;
         cfg.m_max_mm = M_HEIGHT_MAX_MM;
         cfg.s_min_mm = S_HEIGHT_MIN_MM;
+        cfg.start_samples = 2;
         cfg.min_valid_samples = MIN_VALID_SAMPLES;
-        cfg.clear_samples = 4;
+        cfg.clear_samples = 3;
         cfg.max_valid_distance_mm = static_cast<double>(MAX_VALID_RANGE_MM);
         s.detector_cfg = cfg;
         if (!s.detector.set_config(s.detector_cfg))

@@ -13,6 +13,7 @@ const reasons = {
   RELAY_UNCONFIGURED: "Chưa xác nhận mức kích relay; không thể chạy.",
   FAULT_LOCKED: "Xử lý và xóa lỗi tại máy.",
   FAULT_ACTIVE: "Hệ thống đang có lỗi; xử lý và xóa lỗi tại máy.",
+  BAD_STATION: "Trạm không hợp lệ.",
   LOCAL_ARM_REQUIRED: "Cần cấp quyền điều khiển tại máy.",
   IDLE_AND_HOME_REQUIRED: "Cần tạm dừng và xác nhận cả hai cánh ở HOME.",
   MAINTENANCE_REQUIRED: "Cần chuyển sang bảo trì tại máy.",
@@ -24,7 +25,7 @@ const reasons = {
   COMMAND_PENDING: "Đang chờ lệnh trước hoàn tất.",
   ALREADY_SORTING: "Máy đang phân loại.",
   ALREADY_PAUSED: "Phân loại đang tạm dừng.",
-  SORTING_ACTIVE: "Tạm dừng phân loại trước khi thử.",
+  SORTING_ACTIVE: "Tạm dừng phân loại trước khi thực hiện.",
   NOT_IDLE: "Pico đang chạy băng tải (cần bấm Tạm dừng trước khi đổi cấu hình).",
   BAD_CONFIG: "Thông số cấu hình không hợp lệ hoặc vượt giới hạn firmware.",
   FLASH_ERROR: "Pico không ghi được cấu hình vào Flash.",
@@ -54,7 +55,8 @@ const reasons = {
 };
 const actionNames = {
   ENABLE_SORTING: "Bật phân loại", PAUSE_SORTING: "Tạm dừng phân loại",
-  TEST_PUSHER: "Thử một nhịp gạt", CALIBRATE_TOF: "Hiệu chuẩn ToF"
+  TEST_PUSHER: "Thử một nhịp gạt", CALIBRATE_TOF: "Hiệu chuẩn ToF",
+  SET_REFERENCE: "Đặt mốc mặt băng"
 };
 const results = {pending: "Đang chờ Pico", executed: "Đã thực hiện", rejected: "Bị từ chối", unknown: "Chưa xác nhận"};
 const kinds = {fault_raised: "Lỗi", fault_cleared: "Xóa lỗi", mode_changed: "Chế độ", calibrated: "Hiệu chuẩn"};
@@ -108,6 +110,10 @@ for (const [tray, label] of [["S", "Nhỏ"], ["M", "Vừa"], ["L", "Lớn"]]) {
     </div>`);
 }
 
+let calibGroup = null;
+const refInputDirty = {1: false, 2: false};
+const refControls = [];
+
 const controls = [
   [null, [["ENABLE_SORTING", null], ["PAUSE_SORTING", null]]],
   ["Thử cơ cấu gạt", [["TEST_PUSHER", 1], ["TEST_PUSHER", 2]]],
@@ -119,6 +125,7 @@ const controls = [
     group.className = "control-group";
     group.innerHTML = `<h3>${title}</h3>`;
     $("controls").append(group);
+    if (title === "Hiệu chuẩn mốc mặt băng") calibGroup = group;
   }
   return items.map(([action, station]) => {
     const row = document.createElement("div");
@@ -138,6 +145,58 @@ const controls = [
     return {action, station, button, help};
   });
 });
+
+if (calibGroup) {
+  const manual = document.createElement("div");
+  manual.className = "ref-manual-section";
+  manual.innerHTML = `
+    <h4>Chỉnh tay mốc mặt băng (mm)</h4>
+    <p class="helper ref-hint">Nhập khoảng cách từ mắt ToF xuống mặt băng trống (50–250 mm) để cố định thủ công.</p>
+    <div class="ref-rows" id="ref-manual-rows"></div>`;
+  calibGroup.append(manual);
+  const rowsHost = manual.querySelector("#ref-manual-rows");
+  for (const station of [1, 2]) {
+    const targetClass = station === 1 ? "l" : "s";
+    const targetLabel = station === 1 ? "Gạt L" : "Gạt S";
+    const item = document.createElement("div");
+    item.className = "ref-row";
+    item.innerHTML = `
+      <label for="ref-input-${station}">Trạm ${station} · <span class="${targetClass}">${targetLabel}</span></label>
+      <div class="field-row">
+        <input id="ref-input-${station}" type="number" step="0.1" min="50" max="250" inputmode="decimal" placeholder="Ví dụ: 97" disabled>
+        <button id="ref-save-${station}" type="button" class="secondary" disabled>Đặt mốc</button>
+      </div>
+      <small id="why-SET_REFERENCE-${station}" class="helper">${reasons.OFFLINE}</small>`;
+    rowsHost.append(item);
+    const input = item.querySelector(`#ref-input-${station}`);
+    const button = item.querySelector(`#ref-save-${station}`);
+    const help = item.querySelector(`#why-SET_REFERENCE-${station}`);
+    input.setAttribute("aria-describedby", help.id);
+    input.addEventListener("input", () => {
+      refInputDirty[station] = true;
+    });
+    input.addEventListener("blur", () => {
+      if (input.value.trim() === "") refInputDirty[station] = false;
+    });
+    const submitRef = () => {
+      const mm = Number(input.value);
+      if (!Number.isFinite(mm) || mm < 50 || mm > 250) {
+        write("maintenance-feedback", "Mốc mặt băng phải nằm trong khoảng 50–250 mm.");
+        input.focus();
+        return;
+      }
+      sendCommand("SET_REFERENCE", station, Math.round(mm * 10) / 10);
+    };
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!button.disabled) submitRef();
+      }
+    });
+    button.addEventListener("click", submitRef);
+    refControls.push({station, input, button, help});
+  }
+}
 
 async function api(url, body) {
   const options = {cache: "no-store", signal: AbortSignal.timeout(1800)};
@@ -180,6 +239,17 @@ function connection() {
       ? "Nhập a rồi Enter trong cửa sổ launcher để cấp quyền lại."
       : describe(reason);
     write(item.help.id, reason ? detail : busy ? reasons.COMMAND_PENDING : "Sẵn sàng gửi lệnh.");
+  }
+  for (const item of refControls) {
+    const rule = state?.controls?.SET_REFERENCE;
+    const reason = live ? rule?.[item.station] : "OFFLINE";
+    const busy = Boolean(controlStatus);
+    item.input.disabled = reason !== null || busy;
+    item.button.disabled = reason !== null || busy;
+    const detail = reason === "LOCAL_ARM_REQUIRED" && state?.simulated
+      ? "Nhập a rồi Enter trong cửa sổ launcher để cấp quyền lại."
+      : describe(reason);
+    write(item.help.id, reason ? detail : busy ? reasons.COMMAND_PENDING : "Sẵn sàng đặt mốc.");
   }
 }
 
@@ -273,6 +343,10 @@ function renderStatus() {
     write(`valid-${i}`, station ? station.sample_valid ? "Mẫu ToF hợp lệ" : "Mẫu ToF không hợp lệ" : "Chờ mẫu ToF");
     write(`push-${i}`, value(station?.push_count));
     write(`reference-${i}`, value(station?.reference_mm, " mm"));
+    const refInput = $(`ref-input-${i}`);
+    if (refInput && !refInputDirty[i] && document.activeElement !== refInput && station?.reference_mm != null) {
+      refInput.value = String(station.reference_mm);
+    }
     const active = live && station?.sample_valid && displayHeight > (i === 1 ? 10 : 5.5);
     $(`belt-node-${i}`)?.classList.toggle("active", active);
   }
@@ -303,15 +377,19 @@ function renderStatus() {
   connection();
 }
 
-async function sendCommand(action, station) {
+async function sendCommand(action, station, referenceMm) {
   const version = ++commandVersion;
   controlStatus = action;
   connection();
   const feedback = station ? "maintenance-feedback" : "command-feedback";
   write(feedback, reasons.WAITING_ACK);
   try {
-    let result = await api("/api/commands", {action, station});
+    const payload = referenceMm === undefined ? {action, station} : {action, station, reference_mm: referenceMm};
+    let result = await api("/api/commands", payload);
     while (version === commandVersion) {
+      if (result.state === "executed" && result.reason === "OK" && action === "SET_REFERENCE" && station) {
+        refInputDirty[station] = false;
+      }
       write(feedback, result.state === "executed" && result.reason === "OK"
         ? `Pico đã xác nhận lệnh ${actionNames[action].toLocaleLowerCase("vi")}${station ? ` tại trạm ${station}` : ""}.`
         : `${results[result.state]} · ${describe(result.reason)}`);

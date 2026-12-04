@@ -50,13 +50,14 @@ def main():
     if not (1 <= web_port <= 65535 and 1 <= mqtt_port <= 65535):
         raise ValueError("PEGATRON_WEB_PORT và PEGATRON_MQTT_PORT phải nằm trong khoảng 1–65535.")
     url = f"http://127.0.0.1:{web_port}"
+    open_url = f"{url}/?v=12"
     current = probe(url)
     if current:
         if current["device_id"] != device:
             raise RuntimeError(f"Dashboard đang chạy với {current['device_id']}. Hãy dừng phiên đó để đổi chế độ.")
         print(f"Dashboard đang mở tại {url}", flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            webbrowser.open(open_url)
         return
     for port in (web_port, mqtt_port):
         if listening(port):
@@ -99,7 +100,7 @@ def main():
         start("USB Console" if physical else "Simulator", source, interactive_sim)
         print(f"\nPEGATRON • {url} • {device}\nNhấn Ctrl+C để dừng.\n", flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            webbrowser.open(open_url)
         while True:
             verify_children()
             time.sleep(0.5)

@@ -103,14 +103,15 @@ static void permission_json(char text[80], const char *deny) {
     else snprintf(text, 80, "{\"allowed\":true,\"reason\":\"OK\"}");
 }
 
-static void permissions_json(char text[520], const pegatron_snapshot *snapshot) {
-    char p[6][80];
-    for (unsigned i = 0; i < 6; ++i) permission_json(p[i], snapshot->deny[i]);
-    snprintf(text, 520,
+static void permissions_json(char text[720], const pegatron_snapshot *snapshot) {
+    char p[8][80];
+    for (unsigned i = 0; i < 8; ++i) permission_json(p[i], snapshot->deny[i]);
+    snprintf(text, 720,
              "{\"ENABLE_SORTING\":%s,\"PAUSE_SORTING\":%s,"
              "\"TEST_PUSHER\":{\"station_1\":%s,\"station_2\":%s},"
-             "\"CALIBRATE_TOF\":{\"station_1\":%s,\"station_2\":%s}}",
-             p[0], p[1], p[2], p[3], p[4], p[5]);
+             "\"CALIBRATE_TOF\":{\"station_1\":%s,\"station_2\":%s},"
+             "\"SET_REFERENCE\":{\"station_1\":%s,\"station_2\":%s}}",
+             p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
 }
 
 static bool fault_active(const pegatron_snapshot *snapshot, unsigned i) {
@@ -121,7 +122,7 @@ static bool publish_snapshot(const pegatron_snapshot *snapshot, uint64_t uptime_
     const unsigned mode = (unsigned)snapshot->mode;
     if (mode >= sizeof modes / sizeof modes[0]) return false;
 
-    static char payload[1850], permissions[520], first[180], second[180], belt[220], cfg[240], faults[128];
+    static char payload[2048], permissions[720], first[180], second[180], belt[220], cfg[240], faults[128];
     char s[24], m[24], l[24];
     faults[0] = '\0';
     size_t used = 0;
@@ -506,6 +507,7 @@ static void handle_command(const char *json) {
     else if (!strcmp(action, "PAUSE_SORTING")) command.action = PEGATRON_PAUSE;
     else if (!strcmp(action, "TEST_PUSHER")) command.action = PEGATRON_TEST;
     else if (!strcmp(action, "CALIBRATE_TOF")) command.action = PEGATRON_CALIBRATE;
+    else if (!strcmp(action, "SET_REFERENCE")) command.action = PEGATRON_SET_REFERENCE;
     else return send_ack(id, false, "BAD_ACTION", mode_name);
 
     if (!json_field(json, "link_id", link, sizeof link) || strcmp(link, link_id))
@@ -516,10 +518,15 @@ static void handle_command(const char *json) {
     if (!json_field(json, "observed_uptime_ms", num, sizeof num) || sscanf(num, "%" SCNu64, &observed) != 1 ||
         observed > now_ms || now_ms - observed > COMMAND_MAX_AGE_MS)
         return send_ack(id, false, "STALE_COMMAND", mode_name);
-    if (command.action == PEGATRON_TEST || command.action == PEGATRON_CALIBRATE) {
+    if (command.action == PEGATRON_TEST || command.action == PEGATRON_CALIBRATE || command.action == PEGATRON_SET_REFERENCE) {
         if (!json_field(json, "station", num, sizeof num) || (num[0] != '1' && num[0] != '2') || num[1])
             return send_ack(id, false, "BAD_STATION", mode_name);
         command.station = (uint8_t)(num[0] - '0');
+    }
+    if (command.action == PEGATRON_SET_REFERENCE) {
+        if (!json_field(json, "reference_mm", num, sizeof num) || !parse_tenths_u16(num, &command.reference_mm_x10) ||
+            command.reference_mm_x10 < 500 || command.reference_mm_x10 > 2500)
+            return send_ack(id, false, "REFERENCE_OUT_OF_RANGE", mode_name);
     }
     for (unsigned i = 0; i < 4; ++i)
         if (!strcmp(recent_ids[i], id)) return;  // Replay: already answered once.
